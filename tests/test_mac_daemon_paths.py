@@ -428,6 +428,12 @@ class _BindSocket:
     def __call__(self, *a, **k):
         return self
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
     def settimeout(self, t):
         pass
 
@@ -544,6 +550,76 @@ class TestResolvePorts(_PathsCase):
         self.d._apply_ports(op_config.PortConfig.from_offset(0))
         with mock.patch("socket.socket", _BindSocket({8080: None, self.d.proxy_port: None}, [])):
             self.assertEqual(self.d.check_port_conflict(), [8080, self.d.proxy_port])
+
+
+class _Completed:
+    def __init__(self, stdout="", returncode=0):
+        self.stdout, self.returncode = stdout, returncode
+
+
+class TestPortConflictOwnForward(_PathsCase):
+    """A busy port held by this install's own Colima/Lima forward (the ssh
+    mux keeps the forwarded ports while the containers are stopped or slow)
+    is no conflict; any other holder is (2026-11-30: the "Cannot Start"
+    dialog over a running site; 2026-10-31: another Lima VM on 8080)."""
+
+    def run_with(self, listeners):
+        """listeners: {port: [(pid, command line)]}, what lsof/ps answer."""
+        commands = {pid: cmd for held in listeners.values() for pid, cmd in held}
+
+        def fake_run(argv, **kw):
+            if argv[0] == "lsof":
+                port = int(argv[2].split(":")[1])
+                return _Completed("".join(f"{pid}\n" for pid, _ in listeners.get(port, [])),
+                                  0 if listeners.get(port) else 1)
+            if argv[0] == "ps":
+                pid = int(argv[-1])
+                return _Completed(commands.get(pid, ""), 0 if pid in commands else 1)
+            raise AssertionError(argv)
+        return fake_run
+
+    def check(self, busy, listeners):
+        self.d._apply_ports(op_config.PortConfig.from_offset(0))
+        with mock.patch("socket.socket", _BindSocket({p: None for p in busy}, [])), \
+                mock.patch("subprocess.run", side_effect=self.run_with(listeners)):
+            return self.d.check_port_conflict()
+
+    def own_mux(self):
+        return f"ssh: {self.d.colima_home}/_lima/colima/ssh.sock [mux]"
+
+    def test_own_vm_forward_is_no_conflict(self):
+        mux = (4242, self.own_mux())
+        self.assertEqual(self.check([8080, 9050], {8080: [mux], 9050: [mux]}), [])
+
+    def test_own_hostagent_is_no_conflict(self):
+        ha = (77, f"/x/limactl hostagent --pidfile {self.d.colima_home}/_lima/colima/ha.pid colima")
+        self.assertEqual(self.check([8080], {8080: [ha]}), [])
+
+    def test_foreign_listener_is_a_conflict(self):
+        self.assertEqual(self.check([8080], {8080: [(99, "/usr/local/bin/python3 -m http.server 8080")]}),
+                         [8080])
+
+    def test_another_lima_vm_is_a_conflict(self):
+        other = (98, f"ssh: {os.path.expanduser('~')}/.lima/default/ssh.sock [mux]")
+        self.assertEqual(self.check([8080], {8080: [other]}), [8080])
+
+    def test_another_installs_colima_is_a_conflict(self):
+        other = (97, f"ssh: {self.d.colima_home}-2/_lima/colima/ssh.sock [mux]")
+        self.assertEqual(self.check([8080], {8080: [other]}), [8080])
+
+    def test_ours_beside_a_foreign_listener_is_a_conflict(self):
+        self.assertEqual(self.check([8080], {8080: [(4242, self.own_mux()), (99, "nginx")]}),
+                         [8080])
+
+    def test_a_holder_lsof_cannot_see_is_a_conflict(self):
+        # another account's process: the bind test sees it, lsof does not
+        self.assertEqual(self.check([8080], {}), [8080])
+
+    def test_lsof_missing_keeps_the_conflict(self):
+        self.d._apply_ports(op_config.PortConfig.from_offset(0))
+        with mock.patch("socket.socket", _BindSocket({8080: None}, [])), \
+                mock.patch("subprocess.run", side_effect=FileNotFoundError("lsof")):
+            self.assertEqual(self.d.check_port_conflict(), [8080])
 
 
 # ---------------------------------------------------------------------------
