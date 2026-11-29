@@ -1396,6 +1396,14 @@
   bash. `tests/test_launcher_env.py`, `TestPortOffsetFromTheLauncher` in
   `tests/test_onionpress_cli.py`, `TestResolvePorts` in
   `tests/test_mac_daemon_paths.py`.
+- **The daemon's port-conflict dialog never counts our own forward**:
+  `check_port_conflict` bind-tests (so another account's holder still
+  counts), then on a Mac drops a port whose every lsof-visible listener is
+  this install's Lima (`<colima_home>/_lima/`: the ssh mux, hostagent);
+  no check while `docker ps` does not answer. `TestPortConflictOwnForward`
+  in `tests/test_mac_daemon_paths.py`,
+  `test_no_port_conflict_while_docker_does_not_answer` in
+  `tests/test_mac_daemon.py`.
 - **No `LSMultipleInstancesProhibited`** in any Info.plist (enforced across
   users). Launcher `pgrep` uses `-u "$(whoami)"` and matches this bundle's
   MenubarApp only. `tests/test_launcher_pgrep_anchor.py`.

@@ -610,6 +610,15 @@ class TestStatusPass(_DaemonCase):
         self.tick()
         self.assertEqual(self.state()["port_conflict"], [])
 
+    def test_no_port_conflict_while_docker_does_not_answer(self):
+        # a timed-out `docker ps` reads as not running, but the stack may be
+        # up and holding its own ports: no "Cannot Start" dialog on a blip
+        self.docker.answers["ps -a --filter label=com.docker.compose.project"] = (-1, "")
+        with mock.patch.object(self.d, "check_port_conflict", return_value=[8080, 9050]) as check:
+            self.tick()
+        check.assert_not_called()
+        self.assertEqual(self.state()["port_conflict"], [])
+
     def test_a_crash_in_a_pass_still_publishes(self):
         self.d._full_health_pass = mock.Mock(side_effect=RuntimeError("x"))
         self.tick()
