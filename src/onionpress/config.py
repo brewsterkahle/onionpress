@@ -530,7 +530,9 @@ RECORDED_KEYS = {
                         f"{onionnames_client.MAX_NAME_LEN} letters, digits, . _ -, "
                         f"starting and ending with a letter or digit, not all digits"),
     "ONIONNAME_ADDRESS": _onion_address_or_empty(),
-    "ONIONNAME_REGISTERED": _one_of("yes", "no"),
+    # "declined": not registered, and the owner said not to ask again
+    # (`onionpress onionname skip`); nothing retries it.
+    "ONIONNAME_REGISTERED": _one_of("yes", "no", "declined"),
 }
 
 CLI_CONFIG_KEYS = {
@@ -618,7 +620,8 @@ CONFIG_KEY_HELP = {
     "CLOUDFLARE_TUNNEL_TOKEN": "Cloudflare Tunnel token (restart); set with `config set CLOUDFLARE_TUNNEL_TOKEN -` and the token on stdin",
     "ONIONNAME": "recorded at setup: the owner's WordPress login",
     "ONIONNAME_ADDRESS": "recorded at setup: the onionname's address",
-    "ONIONNAME_REGISTERED": "recorded at setup: whether the onionname is registered",
+    "ONIONNAME_REGISTERED": "recorded at setup: whether the onionname is registered "
+                            "(declined: not registered, and not to be asked about)",
 }
 
 def is_hand_edit_only(key: str) -> bool:

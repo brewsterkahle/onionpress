@@ -521,6 +521,13 @@
   rule, `onionnames_client.validate_name` (`setup_logic.validate_onionname`
   and config's ONIONNAME check are it). `TestOnionnameRetry` in
   `tests/test_mac_daemon_paths.py`, `tests/test_onionname_as_data.py`.
+- **A taken onionname is asked about once**: the dialog's one wording is
+  `ui_client.onionname_prompt` (empty field, the login rename an unticked
+  box); "Don't Register a Name" is `onionpress onionname skip`
+  (`ONIONNAME_REGISTERED=declined`), which the retry never touches again;
+  an unanswered dialog changes nothing. The retry takes its own
+  `.onionname-retry`. `TestOnionname` in `tests/test_ui_client.py` and
+  `tests/test_cli_app_commands.py`, `TestOnionnameRetry`.
 - launchd agent `org.onionpress.daemon` (`KeepAlive` on failure only,
   `AbandonProcessGroup`); `onionpress daemon start|stop|status|offline`.
   The launcher's `stop` runs `daemon offline` before stopping containers;

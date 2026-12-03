@@ -1257,13 +1257,16 @@ class Daemon(PortAttributes):
             from . import analytics_sharing
             analytics_sharing.start_analytics_sharing(self)
 
+        self._drop_answered_onionname_collision()
         if (tor_bootstrapped and self._address_known() and not self.is_onionheaven
                 and not self._onionname_retry_in_flight and not self._onionname_retry_giveup):
             pending = self.read_config_value("ONIONNAME", "")
-            registered = self.read_config_value("ONIONNAME_REGISTERED", "no") == "yes"
+            # "declined" (`onionname skip`): the owner left a taken name
+            # unregistered, so it is not asked about again.
+            settled = self.read_config_value("ONIONNAME_REGISTERED", "no") in ("yes", "declined")
             # Not while OnionHeaven is off, nor with ONIONHOME_ADDRESS
             # empty: onionnames_registrar.configured_onionhome.
-            if pending and not registered and self._onionhome_address():
+            if pending and not settled and self._onionhome_address():
                 self._onionname_retry_in_flight = True
                 threading.Thread(target=self._retry_pending_onionname, daemon=True,
                                  name="onionname-retry").start()
@@ -1711,6 +1714,18 @@ class Daemon(PortAttributes):
         from .onionnames_registrar import configured_onionhome
         return configured_onionhome(self.config_file)
 
+    def _drop_answered_onionname_collision(self):
+        """The published collision ends once the owner answered it: another
+        name recorded (`onionname set`) or this one left unregistered
+        (`onionname skip`). The UIs stop offering it."""
+        collision = self._onionname_collision
+        if not collision:
+            return
+        if (self.read_config_value("ONIONNAME", "") != collision.get("name")
+                or self.read_config_value("ONIONNAME_REGISTERED", "no") in ("yes", "declined")):
+            self._onionname_collision = None
+            self.publish_state()
+
     def _retry_pending_onionname(self):
         """An onionname that did not register during setup: registered now
         that Tor is up, by `onionpress onionname set` (app_commands.
@@ -1724,6 +1739,10 @@ class Daemon(PortAttributes):
             if not self._onionhome_address():
                 return      # no OnionHome configured: nothing to retry
             rc, out = self.run_cli(["onionname", "set", name, "--json"], timeout=120)
+            # The marker a deferred `onionname set` leaves is this run's
+            # own: taken at a later tick it rearmed the retry after a
+            # collision, and the second collision was a second dialog.
+            self._take_marker(ONIONNAME_RETRY_MARKER)
             answer = op_confirm.last_json_line(out or "")
             if answer and answer.get("ok") and answer.get("registered"):
                 self.log(f"onionname: retry succeeded for '{name}'")
