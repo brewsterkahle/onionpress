@@ -452,7 +452,8 @@
 - **`onionpress daemon` runs every loop on both platforms; the menubar and
   the tray are views** (menu, dialogs, notifications, setup windows,
   starting the daemon). The menubar runs no loop naming docker, the hub
-  or Tor, no timer but the splash tips. `tests/test_mac_daemon.py`.
+  or Tor, no timer but the splash tips and the onionname dialog's
+  countdown. `tests/test_mac_daemon.py`.
 - **Every platform difference in the daemon is a branch on `self.os_name`**
   (`detect_os()`, overridable for tests), never a second module: sleep
   and wake (`mac_power.MacPowerHandler` / `power.LogindPowerHandler`, one
