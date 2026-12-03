@@ -826,7 +826,8 @@ class OnionPressApp(PortAttributes, rumps.App):
             old_name = name
             for _ in range(5):
                 answer, new_name, rename = self._prompt_onionname(
-                    ui_client.onionname_prompt(name, suggestions, context=context))
+                    ui_client.onionname_prompt(name, suggestions, context=context),
+                    context, name)
                 if answer == "timeout":
                     self.log("onionname: nobody answered; nothing changed")
                     return
@@ -1569,45 +1570,78 @@ class OnionPressApp(PortAttributes, rumps.App):
         (`onionpress backup --check` finds the administrator itself)."""
         return self.read_config_value("ONIONNAME", "").strip()
 
-    def _prompt_onionname(self, prompt):
+    def _prompt_onionname(self, prompt, context="collision", name=""):
         """The pick-an-onionname dialog (ui_client.onionname_prompt's
         wording): ("use", name, rename_admin), ("other", "", False) or,
-        unanswered for five minutes, ("timeout", "", False).
+        unanswered for five minutes, ("timeout", "", False). It says its
+        time limit from the start, counts the last four minutes down
+        (ui_client.onionname_timeout_note) and closes itself at zero.
 
         MUST be called from a background thread; the AppKit modal runs on
         the main thread and we block here until the user dismisses it.
         """
         result = {"answer": "other", "name": "", "rename": False}
         done = threading.Event()
+        limit = ui_client.QUESTION_TIMEOUT_SEC
 
         def _show():
+            timer = None
             try:
                 alert = AppKit.NSAlert.alloc().init()
                 alert.setMessageText_(prompt.title)
                 alert.setInformativeText_(prompt.body)
                 alert.setAlertStyle_(AppKit.NSAlertStyleInformational)
 
+                # Bottom up: the time limit, the rename box, the field.
                 # The field starts empty: Return never commits a suggestion.
-                box_height = 52 if prompt.rename_label else 24
+                width, note_height = 360, 48
+                rename_height = 28 if prompt.rename_label else 0
                 box = AppKit.NSView.alloc().initWithFrame_(
-                    AppKit.NSMakeRect(0, 0, 360, box_height))
-                field = AppKit.NSTextField.alloc().initWithFrame_(
-                    AppKit.NSMakeRect(0, box_height - 24, 360, 24))
-                field.setPlaceholderString_("your-onionname")
-                box.addSubview_(field)
+                    AppKit.NSMakeRect(0, 0, width, note_height + rename_height + 30))
+                note = AppKit.NSTextField.wrappingLabelWithString_(
+                    ui_client.onionname_timeout_note(context, name))
+                note.setFrame_(AppKit.NSMakeRect(0, 0, width, note_height))
+                note.setFont_(AppKit.NSFont.systemFontOfSize_(
+                    AppKit.NSFont.smallSystemFontSize()))
+                note.setTextColor_(AppKit.NSColor.secondaryLabelColor())
+                box.addSubview_(note)
                 rename = None
                 if prompt.rename_label:
                     rename = AppKit.NSButton.alloc().initWithFrame_(
-                        AppKit.NSMakeRect(0, 0, 360, 20))
+                        AppKit.NSMakeRect(0, note_height + 4, width, 20))
                     rename.setButtonType_(AppKit.NSButtonTypeSwitch)
                     rename.setTitle_(prompt.rename_label)
                     rename.setState_(AppKit.NSControlStateValueOff)
                     box.addSubview_(rename)
+                field = AppKit.NSTextField.alloc().initWithFrame_(
+                    AppKit.NSMakeRect(0, note_height + rename_height + 6, width, 24))
+                field.setPlaceholderString_("your-onionname")
+                box.addSubview_(field)
                 alert.setAccessoryView_(box)
                 alert.window().setInitialFirstResponder_(field)
 
                 alert.addButtonWithTitle_(prompt.use)
                 alert.addButtonWithTitle_(prompt.other)
+
+                opened = time.monotonic()
+
+                def _tick(_timer):
+                    try:
+                        elapsed = time.monotonic() - opened
+                        if elapsed >= limit:
+                            # From a timer a modal ends by abortModal.
+                            AppKit.NSApp.abortModal()
+                        elif elapsed >= ui_client.ONIONNAME_COUNTDOWN_AFTER_SEC:
+                            note.setStringValue_(ui_client.onionname_timeout_note(
+                                context, name, limit - elapsed))
+                            note.setTextColor_(AppKit.NSColor.labelColor())
+                    except Exception as e:      # never through PyObjC
+                        self.log(f"onionname: dialog timer: {e}")
+
+                # Common modes: the timer runs while the alert is modal.
+                timer = AppKit.NSTimer.timerWithTimeInterval_repeats_block_(1.0, True, _tick)
+                AppKit.NSRunLoop.currentRunLoop().addTimer_forMode_(
+                    timer, AppKit.NSRunLoopCommonModes)
 
                 AppKit.NSApp.activateIgnoringOtherApps_(True)
                 response = alert.runModal()
@@ -1617,7 +1651,11 @@ class OnionPressApp(PortAttributes, rumps.App):
                     result["rename"] = bool(
                         rename is not None
                         and rename.state() == AppKit.NSControlStateValueOn)
+                elif response == AppKit.NSModalResponseAbort:
+                    result["answer"] = "timeout"
             finally:
+                if timer is not None:
+                    timer.invalidate()
                 done.set()
 
         try:
@@ -1626,10 +1664,14 @@ class OnionPressApp(PortAttributes, rumps.App):
         except ImportError:
             AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(_show)
 
-        # Five minutes, then nothing is changed (the owner may be away).
-        if not done.wait(timeout=ui_client.QUESTION_TIMEOUT_SEC):
-            self.log("onionname: dialog timed out")
+        # The dialog closes itself at the limit; the margin is for a main
+        # thread that was busy when it was asked to show it.
+        if not done.wait(timeout=limit + 60):
+            self.log("onionname: dialog never answered")
             return "timeout", "", False
+        if result["answer"] == "timeout":
+            self.log("onionname: dialog closed after "
+                     f"{limit // 60} minutes without an answer")
         return result["answer"], result["name"], result["rename"]
 
 
@@ -1655,7 +1697,7 @@ class OnionPressApp(PortAttributes, rumps.App):
             if answer.get("error") == "taken":
                 self.log(f"onionname: '{name}' taken; asking for another")
                 _, new_name, _ = self._prompt_onionname(ui_client.onionname_prompt(
-                    name, answer.get("suggestions") or [], context="setup"))
+                    name, answer.get("suggestions") or [], context="setup"), "setup", name)
                 if new_name:
                     name = new_name
                 else:

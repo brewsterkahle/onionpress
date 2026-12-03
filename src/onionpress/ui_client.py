@@ -477,6 +477,32 @@ def onionname_prompt(name: str, suggestions=(), *, context: str = "collision") -
     return OnionnamePrompt(title, body, "Use This Name", other, rename)
 
 
+# The dialog closes itself QUESTION_TIMEOUT_SEC after it opened; from
+# this many seconds on it counts the rest down.
+ONIONNAME_COUNTDOWN_AFTER_SEC = 60
+
+
+def onionname_timeout_note(context: str, name: str, remaining: Optional[float] = None) -> str:
+    """The dialog's line about its own time limit: shown from the moment
+    it opens (*remaining* None), then as a countdown of the *remaining*
+    seconds. It ends with what running out of time means in *context*
+    (onionname_prompt's)."""
+    if remaining is None:
+        minutes = QUESTION_TIMEOUT_SEC // 60
+        when = f"You have {minutes} minutes to choose a name: then this dialog closes."
+    else:
+        left = max(0, int(remaining))
+        when = f"This dialog closes in {left // 60}:{left % 60:02d}."
+    if context == "setup":
+        after = f"Setup then continues as '{name}' without a registered name."
+    elif context == "collision":
+        after = ("This is the time to choose for this run of OnionPress: after that it asks "
+                 f"again at its next start, or use “{ONIONNAME_MENU_TITLE}” in the menu.")
+    else:
+        after = "Nothing is changed if it closes first."
+    return f"{when} {after}"
+
+
 def onionname_choice_due(state: Optional[dict]) -> bool:
     """Whether the menu offers ONIONNAME_MENU_TITLE: a name is recorded but
     not registered (deferred, taken or declined), and onionnames are on

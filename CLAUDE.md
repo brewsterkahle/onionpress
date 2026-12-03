@@ -525,7 +525,9 @@
   `ui_client.onionname_prompt` (empty field, the login rename an unticked
   box); "Don't Register a Name" is `onionpress onionname skip`
   (`ONIONNAME_REGISTERED=declined`), which the retry never touches again;
-  an unanswered dialog changes nothing. The retry takes its own
+  the dialog says its five minutes when it opens, counts the last four
+  down (`onionname_timeout_note`) and closes itself (`abortModal`), which
+  changes nothing. The retry takes its own
   `.onionname-retry`. `TestOnionname` in `tests/test_ui_client.py` and
   `tests/test_cli_app_commands.py`, `TestOnionnameRetry`.
 - launchd agent `org.onionpress.daemon` (`KeepAlive` on failure only,

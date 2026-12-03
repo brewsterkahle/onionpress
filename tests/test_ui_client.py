@@ -984,6 +984,34 @@ class TestOnionname(unittest.TestCase):
         self.assertEqual(ui_client.onionname_prompt("alice", [], context="menu").title,
                          "Choose an onionname")
 
+    def test_the_dialog_says_its_time_limit_then_counts_down(self):
+        note = ui_client.onionname_timeout_note
+        self.assertEqual(ui_client.QUESTION_TIMEOUT_SEC, 300)
+        self.assertEqual(ui_client.ONIONNAME_COUNTDOWN_AFTER_SEC, 60)
+        opened = note("collision", "alice")
+        self.assertTrue(opened.startswith("You have 5 minutes to choose a name"))
+        self.assertIn("asks again at its next start", opened)
+        self.assertIn(ui_client.ONIONNAME_MENU_TITLE, opened)
+        self.assertTrue(note("collision", "alice", 240).startswith("This dialog closes in 4:00."))
+        self.assertTrue(note("menu", "alice", 65.9).startswith("This dialog closes in 1:05."))
+        self.assertTrue(note("menu", "alice", -3).startswith("This dialog closes in 0:00."))
+        self.assertIn("Nothing is changed", note("menu", "alice"))
+        self.assertIn("Nothing is changed", note("menu-taken", "bob"))
+        self.assertIn("continues as 'alice' without a registered name", note("setup", "alice", 10))
+
+    def test_the_menubars_dialog_closes_itself(self):
+        """The timer aborts the modal at the limit (a dialog left open
+        took clicks that did nothing), and that is "timeout": nothing
+        changed, nothing declined."""
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "src", "menubar.py")) as f:
+            src = f.read()
+        self.assertIn("AppKit.NSApp.abortModal()", src)
+        self.assertIn("elapsed >= ui_client.ONIONNAME_COUNTDOWN_AFTER_SEC", src)
+        self.assertIn('elif response == AppKit.NSModalResponseAbort:\n'
+                      '                    result["answer"] = "timeout"', src)
+        self.assertIn("AppKit.NSRunLoopCommonModes", src)
+
     def test_the_menu_offers_it_for_an_unregistered_name(self):
         due = ui_client.onionname_choice_due
         self.assertTrue(due(self.config(ONIONNAME="alice", ONIONNAME_REGISTERED="no")))
