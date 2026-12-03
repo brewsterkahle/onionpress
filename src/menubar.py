@@ -836,8 +836,8 @@ class OnionPressApp(PortAttributes, rumps.App):
                         self.launcher.run_json("onionname", "skip", "--json", timeout=60)
                         self.log(f"onionname: '{old_name}' left unregistered; not asked again")
                     return
-                if not new_name:
-                    continue        # an empty field: ask again
+                if not ui_client.onionname_answer_usable(new_name, name, context):
+                    continue        # empty, or the taken name unchanged: ask again
                 args = ["onionname", "set", new_name] + (["--rename-admin"] if rename else [])
                 rc, result, out, err = self.launcher.run_json(*args, "--json", timeout=180)
                 result = result or {}
@@ -1593,7 +1593,8 @@ class OnionPressApp(PortAttributes, rumps.App):
                 alert.setAlertStyle_(AppKit.NSAlertStyleInformational)
 
                 # Bottom up: the time limit, the rename box, the field.
-                # The field starts empty: Return never commits a suggestion.
+                # The field starts as the current name, to edit: never a
+                # suggestion.
                 width, note_height = 360, 48
                 rename_height = 28 if prompt.rename_label else 0
                 box = AppKit.NSView.alloc().initWithFrame_(
@@ -1616,6 +1617,7 @@ class OnionPressApp(PortAttributes, rumps.App):
                 field = AppKit.NSTextField.alloc().initWithFrame_(
                     AppKit.NSMakeRect(0, note_height + rename_height + 6, width, 24))
                 field.setPlaceholderString_("your-onionname")
+                field.setStringValue_(prompt.prefill)
                 box.addSubview_(field)
                 alert.setAccessoryView_(box)
                 alert.window().setInitialFirstResponder_(field)

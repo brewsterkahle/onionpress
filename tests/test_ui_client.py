@@ -967,6 +967,22 @@ class TestOnionname(unittest.TestCase):
         self.assertIn("stops asking", p.body)
         self.assertIn(ui_client.ONIONNAME_MENU_TITLE, p.body)
 
+    def test_the_field_starts_as_the_current_name(self):
+        """To edit, never a suggestion; unchanged it is the name just
+        found taken, which is asked again rather than sent."""
+        for context in ("collision", "setup", "menu", "menu-taken"):
+            p = ui_client.onionname_prompt("alice", ["alice-2"], context=context)
+            self.assertEqual(p.prefill, "alice")
+        self.assertEqual(ui_client.onionname_prompt("", [], context="menu").prefill, "")
+        usable = ui_client.onionname_answer_usable
+        self.assertFalse(usable("alice", "alice", "collision"))
+        self.assertFalse(usable(" alice ", "alice", "setup"))
+        self.assertFalse(usable("bob", "bob", "menu-taken"))
+        self.assertFalse(usable("", "alice", "menu"))
+        self.assertTrue(usable("alice-blog", "alice", "collision"))
+        # From the menu the recorded name is a fair retry.
+        self.assertTrue(usable("alice", "alice", "menu"))
+
     def test_the_login_rename_is_asked_never_assumed(self):
         p = ui_client.onionname_prompt("alice", [])
         self.assertEqual(p.rename_label,

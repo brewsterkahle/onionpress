@@ -434,15 +434,17 @@ ONIONNAME_MENU_TITLE = "Choose an Onionname…"
 
 
 class OnionnamePrompt(NamedTuple):
-    """The pick-an-onionname dialog: a name field, *use* (the default
-    button; an empty field asks again, it never commits a suggestion) and
-    *other*. *rename_label*, when not empty, is an unticked checkbox: the
-    WordPress login is renamed only when the owner ticks it."""
+    """The pick-an-onionname dialog: a name field starting as *prefill*
+    (the current name, to edit: never a suggestion), *use* (the default
+    button) and *other*. *rename_label*, when not empty, is an unticked
+    checkbox: the WordPress login is renamed only when the owner ticks
+    it."""
     title: str
     body: str
     use: str
     other: str
     rename_label: str
+    prefill: str = ""
 
 
 def onionname_prompt(name: str, suggestions=(), *, context: str = "collision") -> OnionnamePrompt:
@@ -464,7 +466,8 @@ def onionname_prompt(name: str, suggestions=(), *, context: str = "collision") -
         body = f"Another site registered '{name}' first. " + what
         other = {"setup": "Decide Later", "menu-taken": "Cancel"}.get(
             context, "Don't Register a Name")
-    body += "\n\nType the name to register."
+    body += ("\n\nType the name to register." if context == "menu" else
+             f"\n\nChange '{name}' into a name to register.")
     if free:
         body += " Free right now: " + ", ".join(free) + "."
     if context == "setup":
@@ -474,7 +477,15 @@ def onionname_prompt(name: str, suggestions=(), *, context: str = "collision") -
                  f"name later with “{ONIONNAME_MENU_TITLE}” in the OnionPress menu.")
     rename = (f"Also rename my WordPress login from '{name}' to the new name"
               if name and context in ("collision", "menu") else "")
-    return OnionnamePrompt(title, body, "Use This Name", other, rename)
+    return OnionnamePrompt(title, body, "Use This Name", other, rename, prefill=name or "")
+
+
+def onionname_answer_usable(typed: str, name: str, context: str) -> bool:
+    """Whether the name typed in the dialog is worth sending: not empty,
+    and not the prefilled *name* unchanged when that is the name just
+    found taken (from the menu the recorded name is a fair retry)."""
+    typed = (typed or "").strip()
+    return bool(typed) and (context == "menu" or typed != (name or "").strip())
 
 
 # The dialog closes itself QUESTION_TIMEOUT_SEC after it opened; from

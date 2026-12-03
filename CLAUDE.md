@@ -523,8 +523,8 @@
   and config's ONIONNAME check are it). `TestOnionnameRetry` in
   `tests/test_mac_daemon_paths.py`, `tests/test_onionname_as_data.py`.
 - **A taken onionname is asked about once**: the dialog's one wording is
-  `ui_client.onionname_prompt` (empty field, the login rename an unticked
-  box); "Don't Register a Name" is `onionpress onionname skip`
+  `ui_client.onionname_prompt` (the field prefilled with the current
+  name, never a suggestion; the login rename an unticked box); "Don't Register a Name" is `onionpress onionname skip`
   (`ONIONNAME_REGISTERED=declined`), which the retry never touches again;
   the dialog says its five minutes when it opens, counts the last four
   down (`onionname_timeout_note`) and closes itself (`abortModal`), which
