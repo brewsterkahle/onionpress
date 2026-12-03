@@ -38,6 +38,7 @@ socket and threads).
 """
 
 import io
+import inspect
 import json
 import os
 import shutil
@@ -686,6 +687,37 @@ class TestOnionnameRetry(_PathsCase):
         self.assertTrue(self.d._onionname_retry_giveup)
         self.assertEqual(self.state()["onionname_collision"],
                          {"name": "mysite", "suggestions": ["mysite2", "mysite-blog"]})
+
+    def test_the_retrys_own_marker_never_rearms_it(self):
+        """A deferred `onionname set` leaves .onionname-retry. Taken at a
+        later tick it reset the give-up after a collision, and the second
+        collision (other suggestions) was a second dialog."""
+        marker = os.path.join(self.dir, op_daemon.ONIONNAME_RETRY_MARKER)
+        open(marker, "w").close()
+        self.retry({"error": "taken", "name": "mysite", "suggestions": ["mysite2"]}, rc=2)
+        self.assertFalse(os.path.exists(marker))
+        self.assertTrue(self.d._onionname_retry_giveup)
+
+    def answered(self, **config):
+        self.d._onionname_collision = {"name": "mysite", "suggestions": ["mysite2"]}
+        with open(os.path.join(self.dir, "config"), "a") as f:
+            f.writelines(f"{k}={v}\n" for k, v in config.items())
+        self.d._drop_answered_onionname_collision()
+        return self.d._onionname_collision
+
+    def test_a_collision_stays_until_it_is_answered(self):
+        self.assertIsNotNone(self.answered())
+
+    def test_a_skipped_collision_is_dropped(self):
+        """`onionname skip` (ONIONNAME_REGISTERED=declined)."""
+        self.assertIsNone(self.answered(ONIONNAME_REGISTERED="declined"))
+        self.assertIsNone(self.state()["onionname_collision"])
+
+    def test_a_declined_name_is_never_retried(self):
+        src = inspect.getsource(op_daemon.Daemon)
+        self.assertIn('settled = self.read_config_value("ONIONNAME_REGISTERED", "no") '
+                      'in ("yes", "declined")', src)
+        self.assertIn("if pending and not settled and self._onionhome_address():", src)
 
     def test_an_unreachable_registrar_tries_again_later(self):
         self.retry({"ok": True, "name": "mysite", "registered": False, "note": "x"})

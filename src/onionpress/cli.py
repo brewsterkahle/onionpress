@@ -1895,7 +1895,7 @@ def _run_open(run):
 def _add_onionname(sub, name):
     p = sub.add_parser(
         name,
-        help="The site's onionname (its OnionHome name): show | set NAME [--json]")
+        help="The site's onionname (its OnionHome name): show | set NAME | skip [--json]")
     onionname_sub = p.add_subparsers(dest="onionname_command")
     p_show = onionname_sub.add_parser("show", help="The recorded name, address and "
                                                    "whether it is registered")
@@ -1909,6 +1909,10 @@ def _add_onionname(sub, name):
                        help="Rename the WordPress admin whose login is the current "
                             "onionname to NAME (after a collision)")
     p_set.add_argument("--json", action="store_true", help="As JSON")
+    p_skip = onionname_sub.add_parser(
+        "skip", help="Leave the recorded onionname unregistered and stop asking "
+                     "for another (after a taken name); `set NAME` picks one later")
+    p_skip.add_argument("--json", action="store_true", help="As JSON")
 
 
 def _run_onionname(run):
@@ -1919,6 +1923,8 @@ def _run_onionname(run):
         return run.help("onionname")
     if args.onionname_command == "show":
         return app_commands.onionname_show(paths, json_output=args.json, out=sys.stdout)
+    if args.onionname_command == "skip":
+        return app_commands.onionname_skip(paths, log, json_output=args.json, out=sys.stdout)
     # The registrar signs with the served key (key_manager.extract_keys:
     # plain `docker`), so the docker environment _hub_context sets up.
     _hub_context(args.data_dir, log)

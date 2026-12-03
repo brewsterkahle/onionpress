@@ -1483,10 +1483,22 @@ class TestMenubarIsAView(unittest.TestCase):
                 self.assertIs(getattr(op_daemon, name), getattr(daemon_client, name))
 
     def test_no_timer_but_the_splash_tips(self):
+        """And one dialog's own clock: the onionname dialog counts its
+        five minutes down and closes itself. It names no docker, hub or
+        Tor and runs no command."""
         timers = [m.start() for m in re.finditer(r"rumps\.Timer\(|NSTimer\.", self.src)]
-        self.assertLessEqual(len(timers), 2)
+        self.assertLessEqual(len(timers), 3)
+        countdown = []
         for pos in timers:
-            self.assertIn("tip", self.src[pos - 600:pos + 600].lower())
+            near = self.src[pos - 600:pos + 600]
+            if "onionname_timeout_note" in near:
+                countdown.append(near)
+            else:
+                self.assertIn("tip", near.lower())
+        self.assertLessEqual(len(countdown), 1)
+        for near in countdown:
+            for word in ("docker", "launcher", "subprocess", "hub", "tor_"):
+                self.assertNotIn(word, near)
 
     def test_the_loops_left_read_a_file_only(self):
         """Every `while` loop in the menubar: the view tick (a file read),

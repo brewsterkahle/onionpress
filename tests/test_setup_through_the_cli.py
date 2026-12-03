@@ -492,7 +492,9 @@ class TestTheUIsRunTheCli(unittest.TestCase):
             self.assertIn('"--json"', src)
             self.assertIn('later = ["--register-later"]', src)
             self.assertIn('answer.get("error") == "taken"', src)
-        self.assertIn('"onionname", "set", new_name, "--rename-admin", "--json"', menubar)
+        # The login is renamed only when the owner ticked the box.
+        self.assertIn('args = ["onionname", "set", new_name] + (["--rename-admin"] if rename else [])',
+                      menubar)
 
     def test_the_password_env_is_one_name(self):
         self.assertEqual(ui_client.SETUP_PASSWORD_ENV, setup_logic.SETUP_PASSWORD_ENV)

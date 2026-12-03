@@ -57,7 +57,8 @@ ACTIONS = (
     'self.launcher.run("quit", "--leave-menubar"',
     # Issue #527: the first-run install, the onionname, the browser.
     'self.launcher.run_json(\n                "setup", "--user", name, "--title", sw.site_title,',
-    'self.launcher.run_json(\n                "onionname", "set", new_name, "--rename-admin", "--json"',
+    'self.launcher.run_json(*args, "--json", timeout=180)',
+    'self.launcher.run_json("onionname", "skip", "--json"',
     'self.launcher.run_json("open", "onion", "--json"',
     'self.launcher.run_async("open", "site")',
     # Issue #546: the download page too; the first run's extension wait

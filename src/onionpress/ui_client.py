@@ -428,6 +428,123 @@ def host_cloudflared_notice(state: Optional[dict], os_name: str) -> Optional[Not
         "Then restart OnionPress.")
 
 
+# ─── The onionname ───────────────────────────────────────────────────────
+
+ONIONNAME_MENU_TITLE = "Choose an Onionname…"
+
+
+class OnionnamePrompt(NamedTuple):
+    """The pick-an-onionname dialog: a name field starting as *prefill*
+    (the current name, to edit: never a suggestion), *use* (the default
+    button) and *other*. *rename_label*, when not empty, is an unticked
+    checkbox: the WordPress login is renamed only when the owner ticks
+    it."""
+    title: str
+    body: str
+    use: str
+    other: str
+    rename_label: str
+    prefill: str = ""
+
+
+def onionname_prompt(name: str, suggestions=(), *, context: str = "collision") -> OnionnamePrompt:
+    """The dialog's one wording. *context*: "collision" (the daemon found
+    *name* taken: *other* leaves it unregistered for good, `onionname
+    skip`), "setup" (taken during the first run, no WordPress login yet:
+    *other* installs under it unregistered) or "menu" (the owner opened
+    it: *other* is Cancel; "menu-taken" when the name typed there was
+    taken: *name* is that name, not the login)."""
+    free = [s for s in (suggestions or []) if isinstance(s, str) and s][:3]
+    what = ("An onionname is a short name OnionHome points at your site's onion "
+            "address. Your site works without one, at its onion address.")
+    if context == "menu":
+        title = "Choose an onionname"
+        body = what + (f"\n\n'{name}' is not registered." if name else "")
+        other = "Cancel"
+    else:
+        title = f"The onionname '{name}' is already taken"
+        body = f"Another site registered '{name}' first. " + what
+        other = {"setup": "Decide Later", "menu-taken": "Cancel"}.get(
+            context, "Don't Register a Name")
+    body += ("\n\nType the name to register." if context == "menu" else
+             f"\n\nChange '{name}' into a name to register.")
+    if free:
+        body += " Free right now: " + ", ".join(free) + "."
+    if context == "setup":
+        body += f"\n\n“{other}” sets the site up as '{name}' without a registered name."
+    elif context == "collision":
+        body += (f"\n\n“{other}” keeps the site as it is and stops asking. You can pick a "
+                 f"name later with “{ONIONNAME_MENU_TITLE}” in the OnionPress menu.")
+    rename = (f"Also rename my WordPress login from '{name}' to the new name"
+              if name and context in ("collision", "menu") else "")
+    return OnionnamePrompt(title, body, "Use This Name", other, rename, prefill=name or "")
+
+
+def onionname_answer_usable(typed: str, name: str, context: str) -> bool:
+    """Whether the name typed in the dialog is worth sending: not empty,
+    and not the prefilled *name* unchanged when that is the name just
+    found taken (from the menu the recorded name is a fair retry)."""
+    typed = (typed or "").strip()
+    return bool(typed) and (context == "menu" or typed != (name or "").strip())
+
+
+# The dialog closes itself QUESTION_TIMEOUT_SEC after it opened; from
+# this many seconds on it counts the rest down.
+ONIONNAME_COUNTDOWN_AFTER_SEC = 60
+
+
+def onionname_timeout_note(context: str, name: str, remaining: Optional[float] = None) -> str:
+    """The dialog's line about its own time limit: shown from the moment
+    it opens (*remaining* None), then as a countdown of the *remaining*
+    seconds. It ends with what running out of time means in *context*
+    (onionname_prompt's)."""
+    if remaining is None:
+        minutes = QUESTION_TIMEOUT_SEC // 60
+        when = f"You have {minutes} minutes to choose a name: then this dialog closes."
+    else:
+        left = max(0, int(remaining))
+        when = f"This dialog closes in {left // 60}:{left % 60:02d}."
+    if context == "setup":
+        after = f"Setup then continues as '{name}' without a registered name."
+    elif context == "collision":
+        after = ("This is the time to choose for this run of OnionPress: after that it asks "
+                 f"again at its next start, or use “{ONIONNAME_MENU_TITLE}” in the menu.")
+    else:
+        after = "Nothing is changed if it closes first."
+    return f"{when} {after}"
+
+
+def onionname_choice_due(state: Optional[dict]) -> bool:
+    """Whether the menu offers ONIONNAME_MENU_TITLE: a name is recorded but
+    not registered (deferred, taken or declined), and onionnames are on
+    (REGISTER_WITH_ONIONHEAVEN yes or unset: they go with OnionHeaven)."""
+    config = ((state or {}).get("status") or {}).get("config")
+    if not isinstance(config, dict):
+        return False
+    choice = str(config.get("REGISTER_WITH_ONIONHEAVEN") or "yes").strip().lower()
+    return (bool(str(config.get("ONIONNAME") or "").strip())
+            and str(config.get("ONIONNAME_REGISTERED") or "no").strip() != "yes"
+            and choice == "yes")
+
+
+def onionname_set_notice(answer: Optional[dict], old_name: str = "") -> Notice:
+    """What `onionname set NAME [--rename-admin] --json` answered, for the
+    owner who just picked the name."""
+    answer = answer or {}
+    name = answer.get("name") or ""
+    if answer.get("registered"):
+        title = f"'{name}' Is Registered"
+        body = answer.get("url") or ""
+    else:
+        title = f"'{name}' Is Not Registered Yet"
+        body = answer.get("note") or ""
+    if answer.get("admin_renamed"):
+        body += f"\n\nYour WordPress login is now '{name}'."
+    elif old_name and old_name != name:
+        body += f"\n\nYour WordPress login is still '{old_name}'."
+    return Notice(title, body.strip())
+
+
 # ─── Backup ──────────────────────────────────────────────────────────────
 
 class BackupUI:

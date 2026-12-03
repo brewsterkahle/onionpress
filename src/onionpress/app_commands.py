@@ -36,6 +36,9 @@ ADDRESS_CACHE = "onion_address"
 # daemon.ONIONNAME_RETRY_MARKER (a test keeps them equal): what the Mac
 # daemon takes on its next tick.
 ONIONNAME_RETRY_MARKER = ".onionname-retry"
+# ONIONNAME_REGISTERED's third value: not registered, and the owner said
+# not to ask again (`onionname skip`). Nothing retries a declined name.
+ONIONNAME_DECLINED = "declined"
 # Said when an onionname is recorded but not registered because
 # OnionHeaven (or OnionHome) is off on this install.
 ONIONNAME_OFF_NOTE = ("Not registered with OnionHome: onionnames are registered only while "
@@ -363,14 +366,16 @@ def open_command(what, paths, docker, *, json_output=False, out=None, extension_
 
 
 # ---------------------------------------------------------------------------
-# onionname show | set
+# onionname show | set | skip
 # ---------------------------------------------------------------------------
 
 def onionname_record(config_file):
     name = onionname_of(config_file)
     address = _config.read_value(config_file, "ONIONNAME_ADDRESS", "").strip()
-    registered = _config.read_value(config_file, "ONIONNAME_REGISTERED", "").strip() == "yes"
+    state = _config.read_value(config_file, "ONIONNAME_REGISTERED", "").strip()
+    registered = state == "yes"
     return {"name": name, "address": address, "registered": registered,
+            "declined": bool(name) and state == ONIONNAME_DECLINED,
             "url": shareable_url(address, name) if name and address else ""}
 
 
@@ -386,7 +391,9 @@ def onionname_show(paths, *, json_output=False, out=None):
         return 0
     print(f"onionname: {record['name']}", file=out)
     print(f"address: {record['address'] or '(not recorded)'}", file=out)
-    print(f"registered: {'yes' if record['registered'] else 'no'}", file=out)
+    print("registered: " + ("yes" if record["registered"] else
+                            "no (left unregistered: onionpress onionname set NAME picks one)"
+                            if record["declined"] else "no"), file=out)
     if record["url"]:
         print(f"url: {record['url']}", file=out)
     return 0
@@ -479,6 +486,35 @@ def register_onionname(name, paths, docker, os_name, log, *, registrar=None,
     else:
         log(f"onionname: {name!r} recorded, OnionPress not running")
     return OnionnameOutcome("recorded", name, [], note, "")
+
+
+def onionname_skip(paths, log, *, json_output=False, out=None):
+    """`onionpress onionname skip [--json]`: the answer "don't register a
+    name" to a taken onionname. The recorded name stays (it is the
+    owner's WordPress login) with ONIONNAME_REGISTERED=declined, which
+    the daemon's retry leaves alone, so no start asks again. A registered
+    name is left as it is; `onionname set NAME` picks one later."""
+    out = out or sys.stdout
+    record = onionname_record(paths.config_file)
+    if record["name"] and not record["registered"] and not record["declined"]:
+        try:
+            log(_config.set_config_value(paths.config_file, "ONIONNAME_REGISTERED",
+                                         ONIONNAME_DECLINED).describe())
+        except (ValueError, OSError) as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            return 2
+        log(f"onionname: {record['name']!r} left unregistered; not asked again")
+        record = onionname_record(paths.config_file)
+    if json_output:
+        print(json.dumps({"ok": True, **record}), file=out)
+    elif not record["name"]:
+        print("No onionname is set (onionpress onionname set NAME).", file=out)
+    elif record["registered"]:
+        print(f"'{record['name']}' is registered: nothing to skip.", file=out)
+    else:
+        print(f"'{record['name']}' stays unregistered and OnionPress will not ask again. "
+              "Pick a name any time: onionpress onionname set NAME", file=out)
+    return 0
 
 
 def onionname_set(name, paths, docker, os_name, log, *, json_output=False, out=None,

@@ -952,6 +952,113 @@ class TestReadySteps(unittest.TestCase):
         self.assertIn("timed_out = True", body[body.index("setup_timeout = 600"):stop])
 
 
+class TestOnionname(unittest.TestCase):
+    """The pick-an-onionname dialog's one wording, when the menu offers
+    it, and what a chosen name's answer says."""
+
+    def config(self, **kw):
+        return {"status": {"config": kw}}
+
+    def test_a_collision_can_be_declined_for_good(self):
+        p = ui_client.onionname_prompt("alice", ["alice-2", "alice-blog"])
+        self.assertEqual(p.title, "The onionname 'alice' is already taken")
+        self.assertEqual((p.use, p.other), ("Use This Name", "Don't Register a Name"))
+        self.assertIn("alice-2, alice-blog", p.body)
+        self.assertIn("stops asking", p.body)
+        self.assertIn(ui_client.ONIONNAME_MENU_TITLE, p.body)
+
+    def test_the_field_starts_as_the_current_name(self):
+        """To edit, never a suggestion; unchanged it is the name just
+        found taken, which is asked again rather than sent."""
+        for context in ("collision", "setup", "menu", "menu-taken"):
+            p = ui_client.onionname_prompt("alice", ["alice-2"], context=context)
+            self.assertEqual(p.prefill, "alice")
+        self.assertEqual(ui_client.onionname_prompt("", [], context="menu").prefill, "")
+        usable = ui_client.onionname_answer_usable
+        self.assertFalse(usable("alice", "alice", "collision"))
+        self.assertFalse(usable(" alice ", "alice", "setup"))
+        self.assertFalse(usable("bob", "bob", "menu-taken"))
+        self.assertFalse(usable("", "alice", "menu"))
+        self.assertTrue(usable("alice-blog", "alice", "collision"))
+        # From the menu the recorded name is a fair retry.
+        self.assertTrue(usable("alice", "alice", "menu"))
+
+    def test_the_login_rename_is_asked_never_assumed(self):
+        p = ui_client.onionname_prompt("alice", [])
+        self.assertEqual(p.rename_label,
+                         "Also rename my WordPress login from 'alice' to the new name")
+        # No WordPress login yet during setup, and after a second taken
+        # name from the menu *name* is not the login.
+        self.assertEqual(ui_client.onionname_prompt("alice", [], context="setup").rename_label, "")
+        self.assertEqual(ui_client.onionname_prompt("bob", [], context="menu-taken").rename_label, "")
+
+    def test_the_other_button_by_context(self):
+        other = {c: ui_client.onionname_prompt("alice", [], context=c).other
+                 for c in ("collision", "setup", "menu", "menu-taken")}
+        self.assertEqual(other, {"collision": "Don't Register a Name", "setup": "Decide Later",
+                                 "menu": "Cancel", "menu-taken": "Cancel"})
+        self.assertEqual(ui_client.onionname_prompt("alice", [], context="menu").title,
+                         "Choose an onionname")
+
+    def test_the_dialog_says_its_time_limit_then_counts_down(self):
+        note = ui_client.onionname_timeout_note
+        self.assertEqual(ui_client.QUESTION_TIMEOUT_SEC, 300)
+        self.assertEqual(ui_client.ONIONNAME_COUNTDOWN_AFTER_SEC, 60)
+        opened = note("collision", "alice")
+        self.assertTrue(opened.startswith("You have 5 minutes to choose a name"))
+        self.assertIn("asks again at its next start", opened)
+        self.assertIn(ui_client.ONIONNAME_MENU_TITLE, opened)
+        self.assertTrue(note("collision", "alice", 240).startswith("This dialog closes in 4:00."))
+        self.assertTrue(note("menu", "alice", 65.9).startswith("This dialog closes in 1:05."))
+        self.assertTrue(note("menu", "alice", -3).startswith("This dialog closes in 0:00."))
+        self.assertIn("Nothing is changed", note("menu", "alice"))
+        self.assertIn("Nothing is changed", note("menu-taken", "bob"))
+        self.assertIn("continues as 'alice' without a registered name", note("setup", "alice", 10))
+
+    def test_the_menubars_dialog_closes_itself(self):
+        """The timer aborts the modal at the limit (a dialog left open
+        took clicks that did nothing), and that is "timeout": nothing
+        changed, nothing declined."""
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "src", "menubar.py")) as f:
+            src = f.read()
+        self.assertIn("AppKit.NSApp.abortModal()", src)
+        self.assertIn("elapsed >= ui_client.ONIONNAME_COUNTDOWN_AFTER_SEC", src)
+        self.assertIn('elif response == AppKit.NSModalResponseAbort:\n'
+                      '                    result["answer"] = "timeout"', src)
+        self.assertIn("AppKit.NSRunLoopCommonModes", src)
+
+    def test_the_menu_offers_it_for_an_unregistered_name(self):
+        due = ui_client.onionname_choice_due
+        self.assertTrue(due(self.config(ONIONNAME="alice", ONIONNAME_REGISTERED="no")))
+        self.assertTrue(due(self.config(ONIONNAME="alice", ONIONNAME_REGISTERED="declined")))
+        self.assertTrue(due(self.config(ONIONNAME="alice", ONIONNAME_REGISTERED="no",
+                                        REGISTER_WITH_ONIONHEAVEN="yes")))
+        self.assertFalse(due(self.config(ONIONNAME="alice", ONIONNAME_REGISTERED="yes")))
+        self.assertFalse(due(self.config(ONIONNAME="", ONIONNAME_REGISTERED="no")))
+        # Onionnames go with OnionHeaven (#554).
+        self.assertFalse(due(self.config(ONIONNAME="alice", ONIONNAME_REGISTERED="no",
+                                         REGISTER_WITH_ONIONHEAVEN="no")))
+        for state in (None, {}, {"status": None}, {"status": {"config": "x"}}):
+            self.assertFalse(due(state))
+
+    def test_what_a_chosen_name_says(self):
+        n = ui_client.onionname_set_notice(
+            {"ok": True, "name": "bobby", "registered": True, "url": "http://x.onion/bobby/"},
+            "alice")
+        self.assertEqual(n.title, "'bobby' Is Registered")
+        self.assertIn("http://x.onion/bobby/", n.body)
+        self.assertIn("still 'alice'", n.body)
+        n = ui_client.onionname_set_notice(
+            {"ok": True, "name": "bobby", "registered": True, "url": "u", "admin_renamed": True},
+            "alice")
+        self.assertIn("login is now 'bobby'", n.body)
+        n = ui_client.onionname_set_notice(
+            {"ok": True, "name": "bobby", "registered": False, "note": "OnionPress keeps trying."})
+        self.assertEqual((n.title, n.body), ("'bobby' Is Not Registered Yet",
+                                             "OnionPress keeps trying."))
+
+
 class TestStatusView(unittest.TestCase):
     """ui_client.status_view: the one view both UIs show of the daemon's
     state, the menubar's six categories and its freshness check."""
