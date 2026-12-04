@@ -7,6 +7,7 @@ scripts in a temp folder standing for the onionpress-site-data volume.
 """
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -217,10 +218,40 @@ class TestWriteTar(Sandbox):
         buf.seek(0)
         with tarfile.open(fileobj=buf) as tf:
             members = {m.name: m for m in tf.getmembers()}
-            self.assertEqual(sorted(members), sorted(found.files + found.dirs))
+            self.assertEqual(sorted(members), sorted(
+                found.files + found.dirs + [static_site.PAGES_MEMBER]))
             self.assertTrue(all(m.isdir() or m.isreg() for m in members.values()))
             self.assertEqual(tf.extractfile("about/index.html").read(), b"about")
             self.assertEqual(stat.S_IMODE(members["css/site.css"].mode), 0o644)
+
+    def test_the_last_member_lists_the_pages_with_what_was_written(self):
+        tree(self.src, {"notes/a b.html": "spaced", "old.HTM": "old"})
+        found = static_site.scan(self.src)
+        buf = io.BytesIO()
+        self.assertEqual(static_site.write_tar(found, buf), 4)
+        buf.seek(0)
+        with tarfile.open(fileobj=buf) as tf:
+            self.assertEqual(tf.getnames()[-1], static_site.PAGES_MEMBER)
+            doc = json.loads(tf.extractfile(static_site.PAGES_MEMBER).read())
+        self.assertEqual(doc["version"], 1)
+        self.assertEqual(sorted(doc["pages"]),
+                         ["/", "/about/", "/notes/a%20b.html", "/old.HTM"])
+        self.assertEqual(doc["pages"]["/about/"], hashlib.sha256(b"about").hexdigest())
+        self.assertEqual(doc["pages"]["/notes/a%20b.html"],
+                         hashlib.sha256(b"spaced").hexdigest())
+
+    def test_a_page_is_an_html_file_at_the_url_it_is_served_at(self):
+        for rel, path in (("index.html", "/"), ("a/index.html", "/a/"),
+                          ("a/b.html", "/a/b.html"), ("a/index.htm", "/a/index.htm"),
+                          ("caf\u00e9.html", "/caf%C3%A9.html"),
+                          ("feed.xml", ""), ("css/site.css", ""), ("html", "")):
+            self.assertEqual(static_site.page_url_path(rel), path, rel)
+
+    def test_the_pages_listed_are_capped_nearest_the_top_first(self):
+        files = ["deep/er/x.html", "index.html", "b.html", "deep/y.html", "a.css"]
+        with unittest.mock.patch.object(static_site, "MAX_WAYBACK_PAGES", 3):
+            self.assertEqual(static_site.wayback_pages(files),
+                             ["b.html", "index.html", "deep/y.html"])
 
     def test_a_file_swapped_for_a_link_after_the_check_is_not_published(self):
         found = static_site.scan(self.src)
@@ -243,6 +274,9 @@ class TestPublish(Sandbox):
             self.assertEqual(self.served(rel), body)
         self.assertFalse(os.path.exists(os.path.join(self.live(), "unsandboxed")))
         self.assertEqual((record["files"], record["sandboxed"]), (4, True))
+        self.assertEqual(record["pages"], 2)
+        with open(os.path.join(self.live(), static_site.PAGES_FILE)) as f:
+            self.assertEqual(sorted(json.load(f)["pages"]), ["/", "/about/"])
         state = static_site.read_state(self.data_dir)
         self.assertEqual(state["current"], record["id"])
         self.assertEqual(state["generations"][0]["top_level"],

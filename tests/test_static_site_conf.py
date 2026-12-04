@@ -104,12 +104,26 @@ class TestConfText(unittest.TestCase):
         self.assertEqual(compose["volumes"]["site-data"]["name"], "onionpress-site-data")
 
     def test_nothing_in_wordpress_writes_the_site(self):
+        # One plugin names the volume: the Wayback sweep, which reads the
+        # live generation's list of pages and nothing else.
         plugins = os.path.join(REPO, "app", "Resources", "plugins")
+        named = {}
         for root, _dirs, files in os.walk(plugins):
             for name in files:
-                if name.endswith(".php"):
-                    self.assertNotIn("onionpress-site", _read(os.path.join(root, name)),
-                                     f"{name}: the static site is the host's to publish")
+                if name.endswith(".php") and "onionpress-site" in _read(os.path.join(root, name)):
+                    named[name] = _read(os.path.join(root, name))
+        self.assertEqual(list(named), ["onionpress-wayback-archive.php"],
+                         "the static site is the host's to publish")
+        source = named["onionpress-wayback-archive.php"]
+        self.assertEqual(source.count("onionpress-site"), 1)
+        # The define and one reader.
+        self.assertEqual(len(re.findall(r"OP_WB_STATIC_MANIFEST(?!_)", source)), 2)
+        reader = source[source.index("function onionpress_wayback_static_pages()"):]
+        reader = reader[:reader.index("\n}\n")]
+        self.assertRegex(reader, r"OP_WB_STATIC_MANIFEST(?!_)")
+        for call in ("file_put_contents", "fopen", "unlink", "rename", "mkdir", "touch",
+                     "symlink", "copy(", "chmod"):
+            self.assertNotIn(call, reader)
 
 
 def _apache():

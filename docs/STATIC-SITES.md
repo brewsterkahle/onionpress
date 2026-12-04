@@ -93,12 +93,28 @@ onionpress site publish DIR --unsandboxed
 The choice belongs to the publish: publishing again without the flag
 sandboxes the site again.
 
+## In the Wayback Machine
+
+The sweep that sends WordPress's posts to the Internet Archive's Wayback
+Machine sends the static site's pages too, so they outlive the address.
+A publish lists every `.html` / `.htm` file (the 20,000 nearest the top
+of the folder, if there are more) and says how many; the sweep picks the
+list up within a few minutes and works through it at the pace
+archive.org allows, alongside the posts. Each capture takes the page with
+its images, styles and scripts. A later publish archives again only the
+pages whose file changed, and new ones.
+
+It needs what the posts need: an archive.org login (OnionPress Settings)
+and a reachable address. Progress is on the Wayback Archive page in
+wp-admin. There is no switch to keep a static site out of the archive.
+
+Not archived: files no page shows (a linked PDF or download), and pages
+past the 20,000.
+
 ## What it does not do yet
 
 - **Backups** do not hold the static site. It is a copy of your folder;
   after a restore on another computer, publish it again.
-- **The Wayback Machine sweep** archives WordPress posts, not the static
-  site's pages.
 - Dot-folders are never served, so `/.well-known/` is not available.
 
 ## For tools that publish to OnionPress
@@ -116,6 +132,7 @@ as a new generation on the `onionpress-site-data` volume:
 
 ```
 /var/lib/onionpress-site/generations/<id>/site/...
+/var/lib/onionpress-site/generations/<id>/pages.json
 /var/lib/onionpress-site/current -> generations/<id>
 ```
 

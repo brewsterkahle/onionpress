@@ -19,6 +19,9 @@ volume:
 
     /var/lib/onionpress-site/generations/<id>/site/...   the files
     /var/lib/onionpress-site/generations/<id>/unsandboxed (--unsandboxed)
+    /var/lib/onionpress-site/generations/<id>/pages.json  the HTML pages,
+        each with its sha256: the Wayback sweep archives the live
+        generation's (onionpress-wayback-archive.php)
     /var/lib/onionpress-site/current -> generations/<id>
 
 `current` is a link renamed into place, so a visitor sees the old site
@@ -34,6 +37,8 @@ that a published top-level folder would hide.
 """
 
 import datetime
+import hashlib
+import io
 import json
 import os
 import re
@@ -45,6 +50,7 @@ import tarfile
 import tempfile
 import threading
 import unicodedata
+import urllib.parse
 
 from . import confirm as _confirm
 from . import wp_files
@@ -58,6 +64,13 @@ KEEP_GENERATIONS = 3
 MAX_FILES = 100_000
 MAX_NAME_BYTES = 255
 PUBLISH_FLOOR_S = 300
+
+# The pages the Wayback sweep is told of (onionpress-wayback-archive.php
+# reads the list; its OP_WB_STATIC_* constants are held to these).
+PAGES_FILE = "pages.json"
+PAGES_MEMBER = ".onionpress-pages.json"   # a dot-name: no site file has it
+PAGE_FILE_RE = re.compile(r"\.html?\Z", re.IGNORECASE)
+MAX_WAYBACK_PAGES = 20_000
 
 GENERATION_ID_RE = re.compile(r"\A[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\Z")
 
@@ -75,6 +88,7 @@ UNPACK_SCRIPT = (
     'b=' + VOLUME_DIR + '; d="$b/generations/$1"; '
     'mkdir -p "$b/generations" && mkdir "$d" "$d/site" || exit 1; '
     'if tar -xf - -C "$d/site" && [ -f "$d/site/index.html" ] '
+    '&& mv "$d/site/' + PAGES_MEMBER + '" "$d/' + PAGES_FILE + '" '
     '&& { [ "$2" != yes ] || : > "$d/unsandboxed"; }; then exit 0; fi; '
     'rm -rf "$d"; exit 1'
 )
@@ -205,10 +219,47 @@ def scan(src_dir):
     return Scan(root, files, dirs, nbytes, top_level, skipped)
 
 
+def page_url_path(rel):
+    """The URL path the page file *rel* is served at ("/" for the top
+    index.html, "/about/" for about/index.html), or "" when *rel* is not
+    a page. Percent-encoded: the sweep sends it to the Wayback Machine."""
+    if not PAGE_FILE_RE.search(rel):
+        return ""
+    folder, _, name = rel.rpartition("/")
+    if name == "index.html":
+        rel = folder + "/" if folder else ""
+    return "/" + urllib.parse.quote(rel, safe="/")
+
+
+def wayback_pages(files):
+    """The page files of *files* the Wayback sweep is told of: at most
+    MAX_WAYBACK_PAGES, the ones nearest the top first."""
+    pages = [rel for rel in files if page_url_path(rel)]
+    pages.sort(key=lambda rel: (rel.count("/"), rel))
+    return pages[:MAX_WAYBACK_PAGES]
+
+
+class _Hashed:
+    """A file whose bytes are hashed as tarfile reads them."""
+
+    def __init__(self, f):
+        self.f = f
+        self.sha256 = hashlib.sha256()
+
+    def read(self, n=-1):
+        data = self.f.read(n)
+        self.sha256.update(data)
+        return data
+
+
 def write_tar(found, out):
     """Write the files *found* (a Scan) lists to the binary stream *out*.
     Each is opened without following a link and must still be a regular
-    file: what is published is what was checked, or nothing."""
+    file: what is published is what was checked, or nothing. The last
+    member is PAGES_MEMBER, the pages and the sha256 of what was written
+    for each. Returns how many pages it lists."""
+    listed = set(wayback_pages(found.files))
+    pages = {}
     with tarfile.open(fileobj=out, mode="w|", format=tarfile.PAX_FORMAT) as tf:
         for rel in found.dirs:
             info = tarfile.TarInfo(rel)
@@ -227,7 +278,19 @@ def write_tar(found, out):
                 info.mode = 0o644
                 info.mtime = int(st.st_mtime)
                 info.size = st.st_size
-                tf.addfile(info, f)
+                if rel in listed:
+                    hashed = _Hashed(f)
+                    tf.addfile(info, hashed)
+                    pages[page_url_path(rel)] = hashed.sha256.hexdigest()
+                else:
+                    tf.addfile(info, f)
+        body = json.dumps({"version": 1, "pages": pages}, sort_keys=True).encode("ascii")
+        info = tarfile.TarInfo(PAGES_MEMBER)
+        info.type = tarfile.REGTYPE
+        info.mode = 0o644
+        info.size = len(body)
+        tf.addfile(info, io.BytesIO(body))
+    return len(pages)
 
 
 # ---- the record on the host ----
@@ -402,6 +465,7 @@ def publish(src_dir, data_dir, docker, log, *, unsandboxed=False, check=False, n
         "id": gen_id,
         "published": gen_id.split("-")[0],
         "files": len(found.files),
+        "pages": len(wayback_pages(found.files)),
         "bytes": found.bytes,
         "top_level": found.top_level,
         "sandboxed": not unsandboxed,
@@ -551,6 +615,9 @@ def run_site_command(args, data_dir, docker, log, *, out=None, err=None):
             verb = "Would publish" if args.check else "Published"
             print(f"{verb} {record['files']} files ({record['bytes']} bytes) as "
                   f"generation {record['id']}.", file=out)
+            print(f"{record.get('pages', 0)} page(s) "
+                  + ("would be" if args.check else "are")
+                  + " listed for the Wayback Machine sweep.", file=out)
             if record["skipped"]:
                 print(f"Left out {len(record['skipped'])} dot-file(s) and folder(s): "
                       + ", ".join(record["skipped"][:5])

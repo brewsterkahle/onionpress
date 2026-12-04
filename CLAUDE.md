@@ -771,6 +771,14 @@
   `allow-same-origin`) unless that publish said `--unsandboxed`.
   `tests/test_static_site.py`, `tests/test_static_site_conf.py` (the
   conf under Apache with the multisite .htaccess).
+- **The Wayback sweep archives its pages from the publish's list**:
+  `write_tar` ends with the HTML pages and each file's sha256, unpacked
+  as `pages.json` beside the generation (at most `MAX_WAYBACK_PAGES`);
+  the plugin reads the live generation's (`onionpress_wayback_static_pages`,
+  every entry held to its shape) and runs them through the one sweep
+  iteration, state in the network option `op_wayback_static_state`; an
+  unchanged page is not archived again. No second submit or poll path.
+  `tests/test_static_site_wayback.py`.
 
 ## Follow Requests Stay Off the Container Network
 - **Never call `wp_remote_*`/`fetch_feed` directly for a follow**: use
