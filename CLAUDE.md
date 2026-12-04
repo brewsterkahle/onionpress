@@ -752,6 +752,26 @@
   qlmanage renders into a private temp folder.
   `tests/test_creations_thumbnails.py`.
 
+## A Static Site Is the Host's to Publish (`onionpress site`)
+- An advanced feature with no setup step, menu item, Settings page field
+  or config key: nothing changes until `onionpress site publish DIR`
+  (`static_site.py`; docs/STATIC-SITES.md). The static site takes `/` and
+  the paths it holds; WordPress keeps `/wp-*`, `/<onionname>/` and the
+  rest (`onionpress-static-site.conf`, inert without a `current` link).
+- **The intake is the CLI, never WordPress**: no plugin, REST route or
+  request file publishes a site. `scan` checks the folder on the host
+  (plain files only, nothing followed, dot-names left out, no `wp-*` /
+  `index.php` / script extension, no top-level name of a WordPress site
+  or user; WordPress not answering is a refusal, not "no names") and the
+  files go in as www-data to the `onionpress-site-data` volume, which
+  only the wordpress service mounts. `onionname set` refuses a name the
+  live site would hide (`hidden_by_site`).
+- Published files are never run (PHP off, `AllowOverride None`) and are
+  sandboxed off WordPress's origin (CSP `sandbox` without
+  `allow-same-origin`) unless that publish said `--unsandboxed`.
+  `tests/test_static_site.py`, `tests/test_static_site_conf.py` (the
+  conf under Apache with the multisite .htaccess).
+
 ## Follow Requests Stay Off the Container Network
 - **Never call `wp_remote_*`/`fetch_feed` directly for a follow**: use
   `onionpress_follow_remote_get/_head/_fetch_feed` (URL shape check, no DNS

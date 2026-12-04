@@ -1,0 +1,130 @@
+# A static site at the root of the address
+
+An advanced feature. OnionPress installs, sets up and runs exactly as
+before until you publish a static site; there is no setting, menu item or
+setup step for it.
+
+A static site is a folder of plain files with an `index.html`: the output
+of Hugo, Jekyll, Eleventy, Astro, moss, a `wget` mirror, or pages written
+by hand. Publishing one puts it at the root of the site's address (the
+onion address, and a Cloudflare Tunnel's domain if there is one).
+WordPress stays where it is:
+
+| Path | Answered by |
+|---|---|
+| `/` and every path the folder holds | the static site |
+| `/<onionname>/…` | WordPress (the blog, the social archives, My Creations) |
+| `/wp-admin/`, `/wp-login.php`, `/wp-json/`, `/wp-content/` | WordPress |
+| any other path | WordPress |
+
+The only thing that changes for visitors is `/` itself, which without a
+static site redirects to `/<onionname>/`. Link to `/<onionname>/` from
+your static site if visitors should find the blog.
+
+## Commands
+
+```
+onionpress site publish DIR [--check] [--unsandboxed] [--json]
+onionpress site status [--json]
+onionpress site rollback [ID] [--json]
+onionpress site remove [--json]
+```
+
+- **publish** checks the folder, copies it into the site and switches to
+  it in one step: a visitor sees the old site or the new one, never half.
+  `--check` only checks and reports. The three newest publishes are kept.
+- **status** shows what is published, whether it is being served, and any
+  name it has come to share with WordPress (see below).
+- **rollback** puts the previous publish back, or the one named.
+- **remove** takes the static site off the root; WordPress answers there
+  again. `rollback` brings it back.
+
+OnionPress must be running. Exit status: 0 done, 1 failed (the site that
+was there stays), 3 refused (nothing changed). With `--json` the answer
+is one JSON object on stdout; a refusal is
+`{"error": "refused", "problems": [...]}` with one line per path.
+
+## What a folder may hold
+
+Checked on your computer before anything is copied:
+
+- An `index.html` at the top.
+- Plain files and folders only. A symbolic link, socket or device is
+  refused; nothing is followed out of the folder.
+- No top-level name that is WordPress's: anything starting with `wp-`,
+  `index.php`, `xmlrpc.php`.
+- No top-level name WordPress uses for a site or a user (your onionname:
+  `/<onionname>/` would be hidden behind it).
+- No scripts the web server would run elsewhere (`.php`, `.phtml`,
+  `.phar`, `.cgi`, `.shtml`). A static site runs nothing on the server.
+- Names starting with a dot (`.git`, `.DS_Store`, `.htaccess`,
+  `.well-known`) are left out and listed, not refused. They are never
+  published.
+- At most 100,000 files.
+
+The check also runs the other way: `onionpress onionname set NAME` refuses
+a name that a published top-level folder would hide. A user or site
+created in wp-admin is not stopped, so `onionpress site status` lists any
+such collision; rename the folder and publish again.
+
+An install whose front page is WordPress's own main site (onionpress.org,
+OnionHome) refuses a static site.
+
+## Scripts in your pages
+
+Your static site shares its address with wp-admin, where you are logged
+in. So by default its pages are served sandboxed
+(`Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups
+allow-modals allow-downloads`): JavaScript runs, but as an origin of its
+own. It cannot read WordPress's cookies or act in your admin session if a
+theme or dependency of the static site turns out to be hostile.
+
+The cost: a sandboxed page has no cookies, `localStorage` or service
+worker of its own, and its requests to the site are cross-origin (every
+published file is sent with `Access-Control-Allow-Origin: *`, so fonts,
+module scripts and `fetch()` of your own JSON work).
+
+If your site needs those and you trust every script it loads:
+
+```
+onionpress site publish DIR --unsandboxed
+```
+
+The choice belongs to the publish: publishing again without the flag
+sandboxes the site again.
+
+## What it does not do yet
+
+- **Backups** do not hold the static site. It is a copy of your folder;
+  after a restore on another computer, publish it again.
+- **The Wayback Machine sweep** archives WordPress posts, not the static
+  site's pages.
+- Dot-folders are never served, so `/.well-known/` is not available.
+
+## For tools that publish to OnionPress
+
+Run `onionpress site publish DIR --json` as the user who runs OnionPress,
+and read the last line of stdout. `--check --json` validates without
+publishing. There is no network endpoint and nothing to authenticate:
+the command is the interface.
+
+## How it works
+
+`onionpress site publish` (`src/onionpress/static_site.py`) streams the
+checked files into the WordPress container as `www-data` and unpacks them
+as a new generation on the `onionpress-site-data` volume:
+
+```
+/var/lib/onionpress-site/generations/<id>/site/...
+/var/lib/onionpress-site/current -> generations/<id>
+```
+
+`current` is a link renamed into place. The WordPress image's
+`onionpress-static-site.conf` serves a request from `current/site` when
+the path is a file there (PHP off, no `.htaccess`), and otherwise leaves
+it to WordPress; with no `current` it matches nothing. What was published
+is recorded in `~/.onionpress/static-site.json`. Uninstall, reset and
+scrub remove the volume with the others.
+
+The serving conf is in the WordPress image, so the feature needs the
+image of the release that carries it; `publish` says so on an older one.

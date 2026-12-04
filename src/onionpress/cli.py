@@ -1927,6 +1927,47 @@ def _run_onionname(run):
                                       rename_admin=args.rename_admin)
 
 
+def _add_site(sub, name):
+    p = sub.add_parser(
+        name,
+        help="A static site at the root of the address (advanced): "
+             "publish DIR | status | rollback [ID] | remove",
+        description="Publish a folder of plain files (a static site generator's "
+                    "output) at the root of the address. WordPress keeps "
+                    "/<onionname>/, /wp-admin/ and every path the folder does "
+                    "not hold. Nothing changes until a site is published.")
+    site_sub = p.add_subparsers(dest="site_command")
+    p_publish = site_sub.add_parser(
+        "publish", help="Check DIR and put it at the root (the site before it "
+                        "is kept for `rollback`)")
+    p_publish.add_argument("folder", metavar="DIR")
+    p_publish.add_argument(
+        "--unsandboxed", action="store_true",
+        help="Let the site's scripts run on the same origin as WordPress's "
+             "admin (cookies, localStorage, same-origin requests). Only for a "
+             "site whose every script you trust")
+    p_publish.add_argument("--check", action="store_true",
+                           help="Check DIR and say what would be published; change nothing")
+    p_publish.add_argument("--json", action="store_true", help="As JSON")
+    p_status = site_sub.add_parser("status", help="What is published, and its generations")
+    p_status.add_argument("--json", action="store_true", help="As JSON")
+    p_rollback = site_sub.add_parser(
+        "rollback", help="Put an earlier generation back (default: the one before)")
+    p_rollback.add_argument("generation", metavar="ID", nargs="?", default="")
+    p_rollback.add_argument("--json", action="store_true", help="As JSON")
+    p_remove = site_sub.add_parser(
+        "remove", help="Take the static site off the root; WordPress answers there again")
+    p_remove.add_argument("--json", action="store_true", help="As JSON")
+
+
+def _run_site(run):
+    from . import static_site
+    if not run.args.site_command:
+        return run.help("site")
+    paths, log, docker, _os_name = _app_setup(run)
+    return static_site.run_site_command(run.args, paths.data_dir, docker, log)
+
+
 # ---- OnionPressCLI's commands ----
 
 def _add_get(sub, name):
@@ -3397,6 +3438,7 @@ _COMMANDS = [
     ("check-docker", _add_check_docker, _run_check_docker),
     ("open", _add_open, _run_open),
     ("onionname", _add_onionname, _run_onionname),
+    ("site", _add_site, _run_site),
     ("get", _add_get, _run_get),
     ("backup", _add_backup, _run_backup),
     ("restore", _add_restore, _run_restore),

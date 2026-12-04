@@ -176,6 +176,10 @@ services:
       - wordpress-data:/var/www/html
       - onionpress-data:/var/lib/onionpress
       - ${ONIONPRESS_DOCUMENTS_DIR:-/tmp/onionpress-no-docs}/Creations/My Creations:/var/www/html/wp-content/creations:rw
+      # A static site published with `onionpress site publish` (advanced;
+      # empty on every install that never ran it). Outside DocumentRoot:
+      # the image's onionpress-static-site.conf serves it, PHP off.
+      - site-data:/var/lib/onionpress-site
     depends_on:
       - db
     restart: unless-stopped
@@ -477,6 +481,10 @@ volumes:
     name: onionpress-wordpress-data
   db-data:
     name: onionpress-db-data
+  # `onionpress site publish`'s generations (static_site.py). Derived from
+  # the owner's own folder: in no backup, removed with the other volumes.
+  site-data:
+    name: onionpress-site-data
   onionpress-data:
     name: onionpress-persistent-data
   # The OnionHeaven hub data: the registry and the onion service key of

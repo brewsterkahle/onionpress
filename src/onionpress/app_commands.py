@@ -493,7 +493,17 @@ def onionname_set(name, paths, docker, os_name, log, *, json_output=False, out=N
     from . import setup_logic
     out = out or sys.stdout
     old_name = onionname_of(paths.config_file)
-    outcome = register_onionname(name, paths, docker, os_name, log, registrar=registrar)
+    from . import static_site
+    if static_site.hidden_by_site((name or "").strip(), paths.data_dir):
+        # The published static site answers /NAME/: the name's WordPress
+        # site would be hidden behind it. Refused before anything is asked.
+        outcome = OnionnameOutcome(
+            "invalid", (name or "").strip(), [], "",
+            f"The static site published at the root has a /{(name or '').strip()}/ "
+            "of its own, which would hide this name's site. Pick another name, "
+            "or publish the static site without that folder.")
+    else:
+        outcome = register_onionname(name, paths, docker, os_name, log, registrar=registrar)
     if outcome.status == "unsaved":
         print(f"ERROR: {outcome.error}", file=sys.stderr)
         return 2

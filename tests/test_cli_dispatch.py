@@ -36,7 +36,8 @@ sys.path.insert(0, os.path.join(PROJECT_ROOT, "src"))
 from onionpress import (  # noqa: E402
     analytics_sharing, app_commands, backup, bundled_plugins, cli, config, confirm, containers, daemon,
     derivatives, docker_versions, handle_action, key_import, launcher_ops, multisite, onionheaven,
-    ports, redact, scrub, secrets_file, setup_logic, start, status_writer, wordpress_egress,
+    ports, redact, scrub, secrets_file, setup_logic, start, static_site, status_writer,
+    wordpress_egress,
 )
 from onionpress.platform import OS  # noqa: E402
 
@@ -165,6 +166,22 @@ ROWS = [
         "app_commands.onionname_set",
         mock.call("new-name", ANY, ANY, "linux", ANY, json_output=True, out=ANY,
                   rename_admin=True), rc=0, returns=0),
+    Row("site publish", ["site", "publish", "/out", "--unsandboxed", "--check", "--json"],
+        "static_site.run_site_command", mock.call(ANY, ANY, ANY, ANY), rc=0, returns=0,
+        setup_cli=False,
+        check=lambda t, m: t.assertEqual(
+            (m.call_args.args[0].folder, m.call_args.args[0].unsandboxed,
+             m.call_args.args[0].check, m.call_args.args[0].json),
+            ("/out", True, True, True))),
+    Row("site status", ["site", "status"], "static_site.run_site_command",
+        mock.call(ANY, ANY, ANY, ANY), rc=0, returns=0, setup_cli=False),
+    Row("site rollback", ["site", "rollback", "20261204T101500Z-0a1b2c3d"],
+        "static_site.run_site_command", mock.call(ANY, ANY, ANY, ANY), rc=3, returns=3,
+        setup_cli=False,
+        check=lambda t, m: t.assertEqual(m.call_args.args[0].generation,
+                                         "20261204T101500Z-0a1b2c3d")),
+    Row("site remove", ["site", "remove", "--json"], "static_site.run_site_command",
+        mock.call(ANY, ANY, ANY, ANY), rc=0, returns=0, setup_cli=False),
     Row("onionname set", ["onionname", "set", "my-name"], "app_commands.onionname_set",
         mock.call("my-name", ANY, ANY, "linux", ANY, json_output=False, out=ANY,
                   rename_admin=False),
@@ -594,6 +611,7 @@ ROWS = [
 ]
 
 MODULES = {
+    "static_site": static_site,
     "cli": cli, "config": config, "handle_action": handle_action, "onionheaven": onionheaven,
     "multisite": multisite, "scrub": scrub, "redact": redact, "backup": backup,
     "wordpress_egress": wordpress_egress, "launcher_ops": launcher_ops,
@@ -607,7 +625,7 @@ MODULES = {
 
 # Subcommands that only group others: without a subcommand each prints
 # its help and exits 1 (TestDispatch); their children are the census's.
-PARENTS = {("config",), ("hub-recovery-key",), ("onionname",)}
+PARENTS = {("config",), ("hub-recovery-key",), ("onionname",), ("site",)}
 
 
 def leaves(tree):
@@ -800,6 +818,11 @@ class TestDispatch(unittest.TestCase):
         rc, out, _ = self._main(["hub-recovery-key"])
         self.assertEqual(rc, 1)
         self.assertIn("usage: onionpress hub-recovery-key", out)
+
+    def test_site_without_a_subcommand_is_help(self):
+        rc, out, _ = self._main(["site"])
+        self.assertEqual(rc, 1)
+        self.assertIn("usage: onionpress site", out)
 
     def test_config_without_a_subcommand_is_help(self):
         rc, out, _ = self._main(["config"])
