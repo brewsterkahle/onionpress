@@ -417,7 +417,9 @@ class TestQuestionText(unittest.TestCase):
 
 class _BackupUI(ui_client.BackupUI):
 
-    def __init__(self, creds=(("admin", PASSWORD),), output=ZIP, stop_on_problem=False):
+    def __init__(self, creds=(("admin", PASSWORD),), output=ZIP, stop_on_problem=False,
+                 static_site=True):
+        self.static_site = static_site
         self.creds = list(creds)
         self.output = output
         self.stop_on_problem = stop_on_problem
@@ -435,6 +437,10 @@ class _BackupUI(ui_client.BackupUI):
         self.shown.append(("choose_output", facts.get("filename")))
         return self.output
 
+    def ask_static_site(self, facts):
+        self.shown.append(("ask_static_site", facts.get("files")))
+        return self.static_site
+
 
 class TestPlanBackup(_Base):
 
@@ -451,6 +457,56 @@ class TestPlanBackup(_Base):
         self.assertEqual(env[BACKUP_PASSWORD_ENV], PASSWORD)
         self.assertEqual(stdin, subprocess.DEVNULL)
         self._no_secret_anywhere()
+
+    def _with_static_site(self):
+        rc, ans = self.stub.backup_check
+        self.stub.backup_check = (rc, {**ans, "static_site": {
+            "files": 12, "bytes": 3 * 1024 * 1024, "sandboxed": True}})
+
+    def test_no_static_site_no_question(self):
+        ui = _BackupUI()
+        plan = ui_client.plan_backup(self.launcher, ui, default_user="admin")
+        self.assertNotIn("ask_static_site", [name for name, _ in ui.shown])
+        self.assertNotIn("--static-site", plan.args)
+
+    def test_a_static_site_is_asked_about_before_the_file(self):
+        self._with_static_site()
+        for answer, said in ((True, "yes"), (False, "no")):
+            ui = _BackupUI(static_site=answer)
+            plan = ui_client.plan_backup(self.launcher, ui, default_user="admin")
+            self.assertEqual([name for name, _ in ui.shown],
+                             ["ask_credentials", "ask_static_site", "choose_output"])
+            self.assertEqual(plan.args, ["backup", "--json", "-o", ZIP, "--user", "admin",
+                                         "--static-site", said])
+
+    def test_cancel_at_the_static_site_question_is_no_backup(self):
+        self._with_static_site()
+        ui = _BackupUI(static_site=None)
+        self.assertIsNone(ui_client.plan_backup(self.launcher, ui, default_user="admin"))
+        self.assertNotIn("choose_output", [name for name, _ in ui.shown])
+
+    def test_the_static_site_question_has_one_wording(self):
+        text = ui_client.static_site_backup_question({"files": 1200, "bytes": 5 * 1024 * 1024})
+        self.assertIn("(1,200 files, 5.0 MB)", text)
+        self.assertTrue(text.endswith("Put a copy of it in the backup as well?"))
+        # A site this install's record does not know: no numbers, no crash.
+        self.assertNotIn("(", ui_client.static_site_backup_question({"files": None,
+                                                                    "bytes": None}))
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for path in (os.path.join(repo, "src", "menubar.py"),
+                     os.path.join(repo, "linux", "onionpress-tray")):
+            with open(path, encoding="utf-8") as f:
+                source = f.read()
+            self.assertIn("def ask_static_site(self, facts)", source, path)
+            self.assertIn("ui_client.static_site_backup_question(facts)", source, path)
+            self.assertNotIn("Put a copy of it", source, path)
+
+    def test_the_done_message_says_whether_it_is_in(self):
+        self.assertIn("The static site is in the backup.",
+                      ui_client.backup_done_message({"output": ZIP, "static_site": "included"}))
+        self.assertIn("The static site is not in the backup.",
+                      ui_client.backup_done_message({"output": ZIP, "static_site": "left-out"}))
+        self.assertNotIn("static site", ui_client.backup_done_message({"output": ZIP}))
 
     def test_no_username_means_the_clis_owner_and_no_chooser_means_its_file(self):
         """The Linux tray: the password alone, the file the check named."""

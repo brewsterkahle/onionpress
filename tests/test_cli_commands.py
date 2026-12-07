@@ -809,6 +809,89 @@ class TestCmdBackupEdges(Sandbox):
         self.assertIn(f"WARNING: {HUB_DATA_UNSEALED_NOTE}", self.err.getvalue())
 
 
+class TestCmdBackupStaticSite(Sandbox):
+    """A static site at the root goes into the owner's backup when the
+    owner says so: asked by a UI from the check's answer, at a terminal
+    by the command, and taken by a run that can ask nobody."""
+
+    SITE = {"files": 12, "bytes": 3 * 1024 * 1024, "sandboxed": True}
+
+    def setUp(self):
+        super().setUp()
+        self.cli = make_cli(self.dir)
+        self.cli.containers.get_onion_address.return_value = ADDR
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        p = self.stack.enter_context
+        p(mock.patch("onionpress.backup.get_admin_username", return_value="owner"))
+        p(mock.patch("onionpress.backup.verify_wp_admin", return_value=(True, "")))
+        p(mock.patch("onionpress.backup.served_onion_address", return_value=""))
+        self.create = p(mock.patch("onionpress.backup.create_backup",
+                                   side_effect=self._create))
+        self.facts = p(mock.patch("onionpress.static_site.backup_facts",
+                                  return_value=dict(self.SITE)))
+
+    @staticmethod
+    def _create(**kw):
+        return {"static_site": {"sandboxed": True, "files": 12}} \
+            if kw["include_static_site"] else {}
+
+    def took(self):
+        return self.create.call_args.kwargs["include_static_site"]
+
+    def test_the_check_says_there_is_one_to_ask_about(self):
+        self.assertEqual(self.cli.cmd_backup("pw", check=True, json_output=True), 0)
+        self.assertEqual(self.answer()["static_site"], self.SITE)
+        self.create.assert_not_called()
+
+    def test_without_one_nothing_is_said_or_taken(self):
+        self.facts.return_value = None
+        self.assertEqual(self.cli.cmd_backup("pw", check=True, json_output=True), 0)
+        self.assertNotIn("static_site", self.answer())
+        self.assertEqual(self.cli.cmd_backup("pw", "/tmp/x.zip", json_output=True,
+                                             static_site="yes"), 0)
+        self.assertIs(self.took(), False)
+        self.assertNotIn("static_site", self.answer())
+
+    def test_yes_and_no_are_the_owners_answer(self):
+        for said, took, answer in (("yes", True, "included"), ("no", False, "left-out")):
+            self.assertEqual(self.cli.cmd_backup("pw", "/tmp/x.zip", json_output=True,
+                                                 static_site=said), 0)
+            self.assertIs(self.took(), took)
+            self.assertEqual(self.answer()["static_site"], answer)
+
+    def test_a_run_that_can_ask_nobody_takes_it_and_says_so(self):
+        self.assertEqual(self.cli.cmd_backup("pw", "/tmp/x.zip", json_output=True), 0)
+        self.assertIs(self.took(), True)
+        self.assertIn("--static-site no leaves it out", self.err.getvalue())
+
+    def test_a_terminal_is_asked(self):
+        for typed, took in (("\n", True), ("y\n", True), ("n\n", False), ("No\n", False)):
+            with self.subTest(typed=typed):
+                stdin = mock.Mock(isatty=lambda: True, readline=lambda: typed)
+                self.err.isatty = lambda: True
+                with mock.patch("sys.stdin", stdin):
+                    self.assertEqual(self.cli.cmd_backup("pw", "/tmp/x.zip"), 0)
+                self.assertIs(self.took(), took)
+                self.assertIn("Put a copy of it in the backup as well? [Y/n]",
+                              self.err.getvalue())
+                self.assertIn("12 files, 3.0 MB", self.err.getvalue())
+
+    def test_a_ui_is_never_prompted_here(self):
+        stdin = mock.Mock(isatty=lambda: True)
+        stdin.readline.side_effect = AssertionError("prompted under --json")
+        self.err.isatty = lambda: True
+        with mock.patch("sys.stdin", stdin):
+            self.assertEqual(self.cli.cmd_backup("pw", "/tmp/x.zip", json_output=True), 0)
+
+    def test_a_site_that_was_gone_by_the_copy_is_said(self):
+        self.create.side_effect = None
+        self.create.return_value = {}
+        self.assertEqual(self.cli.cmd_backup("pw", "/tmp/x.zip", json_output=True,
+                                             static_site="yes"), 0)
+        self.assertEqual(self.answer()["static_site"], "left-out")
+
+
 class TestCmdRestoreCheckEdges(Sandbox):
 
     def test_an_unreadable_file_is_said_so(self):
@@ -1442,7 +1525,7 @@ class TestSettingsPageBackup(Sandbox):
         self.assertEqual(args[4], cli.__version__)
         self.assertIsInstance(kw.pop("docker"), Docker)
         self.assertEqual(kw, {"include_hub_data": False, "include_host_secrets": False,
-                              "include_onion_key": False})
+                              "include_onion_key": False, "include_static_site": False})
 
     def test_an_older_backup_without_the_flag_has_no_note(self):
         self.create.return_value = {}

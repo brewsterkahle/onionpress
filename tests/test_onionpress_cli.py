@@ -85,7 +85,8 @@ class TestCLIArgParsing(unittest.TestCase):
         # cli.py dispatches backup as cmd_backup(password, output, user) —
         # output and --user both default to None when omitted.
         instance.cmd_backup.assert_called_once_with("mypass", None, None,
-                                                    check=False, json_output=False)
+                                                    check=False, json_output=False,
+                                                    static_site=None)
 
     @mock.patch("onionpress.cli.OnionPressCLI")
     def test_backup_with_output(self, MockCLI):
@@ -94,7 +95,8 @@ class TestCLIArgParsing(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ONIONPRESS_BACKUP_PASSWORD": "mypass"}):
             result = main(["backup", "-o", "/tmp/backup.zip"])
         instance.cmd_backup.assert_called_once_with("mypass", "/tmp/backup.zip", None,
-                                                    check=False, json_output=False)
+                                                    check=False, json_output=False,
+                                                    static_site=None)
 
     @mock.patch("onionpress.cli.OnionPressCLI")
     def test_restore_command(self, MockCLI):

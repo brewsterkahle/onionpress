@@ -779,6 +779,19 @@
   iteration, state in the network option `op_wayback_static_state`; an
   unchanged page is not archived again. No second submit or poll path.
   `tests/test_static_site_wayback.py`.
+- **A backup takes the static site only on the owner's word**:
+  `backup --static-site yes|no`; not said, `--check --json`'s
+  `static_site` has the UI ask (`BackupUI.ask_static_site`, worded once by
+  `ui_client.static_site_backup_question`), a terminal is asked, and a
+  run that can ask nobody takes it and says so. The copy is read as
+  www-data and staged as plain files (`backup.stage_static_site`,
+  metadata `static_site`); a restore publishes it through
+  `static_site.publish(restoring=True)` (every check on the folder; never
+  a failed restore, a WARNING instead). **Never through WordPress**: the
+  page's backup is `include_static_site=False` and its restore
+  `static_site_too=False`. `TestBackup` in `tests/test_static_site.py`,
+  `TestCmdBackupStaticSite` in `tests/test_cli_commands.py`,
+  `TestPlanBackup` in `tests/test_ui_client.py`.
 
 ## Follow Requests Stay Off the Container Network
 - **Never call `wp_remote_*`/`fetch_feed` directly for a follow**: use

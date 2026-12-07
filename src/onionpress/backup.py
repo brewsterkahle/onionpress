@@ -17,7 +17,8 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from onionpress import backup_crypto, derivatives, hub_backup, key_manager, wp_files
+from onionpress import (backup_crypto, derivatives, hub_backup, key_manager, static_site,
+                        wp_files)
 from onionpress.docker import DockerError
 from onionpress.config import (DEFAULTS, prefix_for_address, SECRET_CONFIG_KEYS, load_secrets,
                                read_config, read_value, redact_config,
@@ -545,6 +546,68 @@ def stage_wp_content(dest, log_func, *excludes, wpcontent_bytes=None, docker):
     scrub_staged_tree(dest, log_func, 'wp-content')
 
 
+def stage_static_site(staging, log_func, *, data_dir, docker):
+    """Copy the static site at the root (`onionpress site publish`) into
+    *staging*/static-site as plain files (static_site.backup_tar_argv,
+    unpack_plain_tar, scrub_staged_tree). Returns what metadata.json says
+    of it, {"sandboxed": bool, "files": n}, or None when no static site is
+    being served: the backup then holds none."""
+    facts = static_site.backup_facts(data_dir, docker)
+    if facts is None:
+        log_func("Backup: no static site is being served; none in this backup")
+        return None
+    log_func("Backup: copying the static site...")
+    dest = os.path.join(staging, static_site.BACKUP_DIR)
+    os.makedirs(dest)
+    _stage_container_tar(docker, static_site.backup_tar_argv(), dest, log_func,
+                         'static site',
+                         timeout=wp_files.sized_timeout(facts["bytes"] or 0,
+                                                        _STAGE_COPY_FLOOR_S))
+    scrub_staged_tree(dest, log_func, 'static site')
+    if not os.path.isfile(os.path.join(dest, 'index.html')):
+        raise Exception("the static site's copy has no index.html")
+    files = sum(len(names) for _root, _dirs, names in os.walk(dest))
+    return {"sandboxed": facts["sandboxed"], "files": files}
+
+
+STATIC_SITE_NOT_RESTORED_WARNING = (
+    "WARNING: the backup's static site was not put back at the root: {why}. "
+    "Everything else was restored; publish the site again with "
+    "`onionpress site publish <folder>`.")
+STATIC_SITE_THROUGH_WORDPRESS_NOTE = (
+    "Restore: this backup holds a static site, which the Settings page's "
+    "restore does not publish (a static site is published from the "
+    "computer OnionPress runs on: `onionpress site publish`, or "
+    "`onionpress restore`).")
+
+
+def restore_static_site(staging, metadata, log_func, *, docker, data_dir=None):
+    """Publish the static site a backup holds (its static-site/ folder)
+    as a new generation at the root, through static_site.publish with all
+    of its checks on the folder. Never fails the restore: the database and
+    wp-content are in place by now, so a site that cannot be published
+    (an older WordPress image, a refused folder) is a WARNING that says
+    how to publish it again. Returns True when it was put back."""
+    info = metadata.get('static_site') if isinstance(metadata, dict) else None
+    src = _find_dir(staging, static_site.BACKUP_DIR)
+    if not isinstance(info, dict) or not os.path.isdir(src):
+        return False
+    _data_dir = data_dir if data_dir is not None else _default_data_dir()
+    try:
+        record = static_site.publish(
+            src, _data_dir, docker, log_func,
+            # Only a backup that says so outright is served unsandboxed.
+            unsandboxed=info.get('sandboxed') is False, restoring=True)
+    except static_site.PublishRefused as e:
+        log_func(STATIC_SITE_NOT_RESTORED_WARNING.format(why="; ".join(e.problems[:3])))
+        return False
+    except Exception as e:
+        log_func(STATIC_SITE_NOT_RESTORED_WARNING.format(why=_printable(str(e))))
+        return False
+    log_func(f"Restore: the static site is at the root again ({record['files']} files)")
+    return True
+
+
 # wp-content/creations is the host's ~/OnionPress folder, bind-mounted: a
 # restore writes nothing there (issue #508). An archive that carries the
 # entry anyway (an older backup, a Settings page backup) had www-data's tar
@@ -736,7 +799,7 @@ def _stage_onion_key(staging, onion_address, include_onion_key, log_func, *, doc
 
 def create_backup(onion_address, username, password, output_path, version, log_func, *,
                   docker, data_dir=None, include_hub_data=True, include_host_secrets=True,
-                  include_onion_key=True):
+                  include_onion_key=True, include_static_site=False):
     """Create a full OnionPress backup zip; return its metadata. *docker*
     is the caller's onionpress.docker.Docker (the one runner, issue #477).
 
@@ -772,6 +835,10 @@ def create_backup(onion_address, username, password, output_path, version, log_f
             and says so (ONION_KEY_UNREADABLE_WARNING, metadata
             excludes_onion_key and onion_key_unreadable, issue #519): a
             restore of it keeps the install's own key and address.
+        include_static_site: True copies the static site at the root, when
+            one is being served, into static-site/ (stage_static_site;
+            metadata static_site). The owner is asked (cmd_backup's
+            --static-site); never for a backup handed to WordPress.
     """
     backup_start = time.monotonic()
     _data_dir = data_dir if data_dir is not None else _default_data_dir()
@@ -863,6 +930,13 @@ def create_backup(onion_address, username, password, output_path, version, log_f
             derivatives.prune_image_derivatives(
                 os.path.join(wpcontent_dir, 'uploads'), log_func)
             derivatives.write_archive_marker(wpcontent_dir)
+
+        # 3c. The static site at the root, when the owner said to take it.
+        static_fields = None
+        if include_static_site:
+            with _phase_timer(log_func, 'BACKUP', 'static_site'):
+                static_fields = stage_static_site(staging, log_func, data_dir=_data_dir,
+                                                  docker=docker)
 
         # 4. Backup OnionHeaven data if this is an OnionHeaven hub: the
         #    registry and the registrants' keys, when the volume holds any
@@ -962,6 +1036,8 @@ def create_backup(onion_address, username, password, output_path, version, log_f
         # A hub's: onionheaven_data "sealed" (with the recovery key's id) or
         # "unsealed" (stage_hub_backup).
         metadata.update(hub_fields)
+        if static_fields:
+            metadata['static_site'] = static_fields
         # A check that did not answer: what this backup may lack
         # (unchecked_notes says it with the finished backup).
         if hub is None:
@@ -1362,6 +1438,7 @@ def restore_from_backup(zip_path, password, log_func, *, docker, data_dir=None,
         # install-from-backup path (restore_container_artifacts / apply_config_overrides).
         restore_container_artifacts(staging, metadata, log_func, docker=docker,
                                     hub_volumes=not through_wordpress,
+                                    static_site_too=not through_wordpress,
                                     data_dir=data_dir)
         apply_config_overrides(staging, log_func, data_dir=data_dir,
                                onion_address=metadata.get('onion_address', ''))
@@ -1498,7 +1575,8 @@ def leave_healthcheck_key_out(tor_dir, data_dir, log_func):
 
 
 def restore_container_artifacts(staging, metadata, log_func, *, docker, hub_volumes=True,
-                                name_registry=True, hub_data=None, data_dir=None):
+                                name_registry=True, hub_data=None, data_dir=None,
+                                static_site_too=True):
     """Import a backup's container-side state into the RUNNING db + wordpress
     containers: WordPress DB, wp-content, OnionHeaven data, OnionHome registry,
     and multisite constants. Shared by restore_from_backup (in-place) and the
@@ -1523,6 +1601,10 @@ def restore_container_artifacts(staging, metadata, log_func, *, docker, hub_volu
     data is sealed and no *hub_data* restores everything else and says what
     it left out. Hub data from either source is checked
     (hub_backup.check) before anything is written.
+
+    A backup's static site is published last (restore_static_site, never
+    a failed restore); *static_site_too*=False (the Settings page's
+    restore) leaves it out and says so.
     """
     # docker cp follows a link in the source path (a `wp-content` link to
     # the home folder would copy that folder into the web root) and copies
@@ -1684,6 +1766,15 @@ def restore_container_artifacts(staging, metadata, log_func, *, docker, hub_volu
     # is-installed --network fails and ensure_multisite skips conversion.
     with _phase_timer(log_func, 'RESTORE', 'multisite_constants'):
         _ensure_multisite_constants(log_func, docker=docker)
+
+    # 6. The backup's static site, back at the root.
+    if os.path.isdir(_find_dir(staging, static_site.BACKUP_DIR)):
+        if static_site_too:
+            with _phase_timer(log_func, 'RESTORE', 'static_site'):
+                restore_static_site(staging, metadata, log_func, docker=docker,
+                                    data_dir=data_dir)
+        else:
+            log_func(STATIC_SITE_THROUGH_WORDPRESS_NOTE)
 
 
 # ─── Restoring OnionHome's name registry ────────────────────────────────

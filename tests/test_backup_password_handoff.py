@@ -113,7 +113,7 @@ class TestCLIParsing(unittest.TestCase):
             M.return_value.cmd_backup.return_value = 0
             self.assertEqual(cli.main(["backup"]), 0)
         M.return_value.cmd_backup.assert_called_once_with(
-            SECRET, None, None, check=False, json_output=False)
+            SECRET, None, None, check=False, json_output=False, static_site=None)
 
     def test_backup_output_flag_and_user(self):
         with mock.patch("onionpress.cli.OnionPressCLI") as M, \
@@ -121,7 +121,7 @@ class TestCLIParsing(unittest.TestCase):
             M.return_value.cmd_backup.return_value = 0
             cli.main(["backup", "--output", "/tmp/b.zip", "--user", "bob"])
         M.return_value.cmd_backup.assert_called_once_with(
-            SECRET, "/tmp/b.zip", "bob", check=False, json_output=False)
+            SECRET, "/tmp/b.zip", "bob", check=False, json_output=False, static_site=None)
 
     def test_restore_with_path_only(self):
         with mock.patch("onionpress.cli.OnionPressCLI") as M, \

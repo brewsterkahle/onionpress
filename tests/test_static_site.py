@@ -23,7 +23,7 @@ import unittest.mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from onionpress import app_commands, static_site  # noqa: E402
+from onionpress import app_commands, backup, static_site  # noqa: E402
 
 import fake_docker  # noqa: E402
 
@@ -59,6 +59,14 @@ STUB = textwrap.dedent('''\
             sys.exit(1)
         sys.stdout.write(open(path).read())
         sys.exit(0)
+    if cmd[0] == "tar":
+        argv = [a.replace("{volume}", os.path.join(here, "volume")) for a in cmd]
+        if "GNU" not in subprocess.run(["tar", "--version"], capture_output=True,
+                                       text=True).stdout:      # bsdtar
+            argv = [a for a in argv if a not in ("--hard-dereference",
+                                                 "--ignore-failed-read")]
+            argv.insert(1, "--no-mac-metadata")    # no ._ files of xattrs
+        sys.exit(subprocess.run(argv, env=dict(os.environ, COPYFILE_DISABLE="1")).returncode)
     assert cmd[:2] == ["sh", "-c"], args
     script = cmd[2].replace("{volume}", os.path.join(here, "volume"))
     script = script.replace("{conf}", os.path.join(here, "conf"))
@@ -412,6 +420,150 @@ class TestRollbackAndRemove(Sandbox):
         self.assertFalse(static_site.remove(self.data_dir, self.docker, self.log))
         static_site.rollback("", self.data_dir, self.docker, self.log)
         self.assertEqual(os.path.basename(self.live()), record["id"])
+
+
+class TestBackup(Sandbox):
+    """The static site in a backup: what the owner is asked about
+    (backup_facts), the copy (backup.stage_static_site) and its way back
+    (backup.restore_static_site)."""
+
+    def stage(self):
+        staging = os.path.join(self.tmp, "staging")
+        os.makedirs(staging)
+        return staging, backup.stage_static_site(staging, self.log, data_dir=self.data_dir,
+                                                 docker=self.docker)
+
+    def test_no_static_site_is_nothing_to_ask_about(self):
+        self.assertIsNone(static_site.backup_facts(self.data_dir, self.docker))
+        self.publish()
+        static_site.remove(self.data_dir, self.docker, self.log)
+        self.assertIsNone(static_site.backup_facts(self.data_dir, self.docker))
+        staging, fields = self.stage()
+        self.assertIsNone(fields)
+        self.assertEqual(os.listdir(staging), [])
+
+    def test_a_stopped_site_is_nothing_to_ask_about(self):
+        self.publish()
+        self.answer("stopped", "")
+        self.assertIsNone(static_site.backup_facts(self.data_dir, self.docker))
+
+    def test_the_facts_are_the_live_generations(self):
+        record = self.publish()
+        self.assertEqual(static_site.backup_facts(self.data_dir, self.docker),
+                         {"files": 4, "bytes": record["bytes"], "sandboxed": True})
+        self.publish(unsandboxed=True)
+        self.assertIs(static_site.backup_facts(self.data_dir, self.docker)["sandboxed"], False)
+
+    def test_a_site_this_record_does_not_know_is_still_there_to_back_up(self):
+        self.publish()
+        os.unlink(static_site.state_path(self.data_dir))
+        self.assertEqual(static_site.backup_facts(self.data_dir, self.docker),
+                         {"files": None, "bytes": None, "sandboxed": True})
+
+    def test_the_copy_is_the_served_files_read_as_www_data(self):
+        self.publish()
+        staging, fields = self.stage()
+        self.assertEqual(fields, {"sandboxed": True, "files": 4})
+        copy = os.path.join(staging, static_site.BACKUP_DIR)
+        for rel, body in SITE.items():
+            with open(os.path.join(copy, rel)) as f:
+                self.assertEqual(f.read(), body)
+        # The page list is the publish's to make again, not the backup's.
+        self.assertFalse(os.path.exists(os.path.join(copy, static_site.PAGES_FILE)))
+        self.assertIn("'-u', 'www-data', 'onionpress-wordpress', 'tar'", self.calls())
+
+    def test_a_link_planted_in_the_volume_is_not_in_the_copy(self):
+        self.publish()
+        os.symlink("/etc/hosts", os.path.join(self.live(), "site", "hosts.html"))
+        staging, fields = self.stage()
+        copy = os.path.join(staging, static_site.BACKUP_DIR)
+        self.assertFalse(os.path.lexists(os.path.join(copy, "hosts.html")))
+        self.assertEqual(fields["files"], 4)
+
+    def restored(self, metadata, sites=None, **files):
+        """A backup's staging with the site (plus *files*), on an install
+        that has none; returns restore_static_site's answer."""
+        self.publish(unsandboxed=metadata.get("static_site", {}).get("sandboxed") is False)
+        staging, _ = self.stage()
+        tree(os.path.join(staging, static_site.BACKUP_DIR), files)
+        shutil.rmtree(self.volume)
+        os.makedirs(self.volume)
+        os.unlink(static_site.state_path(self.data_dir))
+        self.logged.clear()
+        if sites:
+            self.answer("sites", sites)
+        return backup.restore_static_site(staging, metadata, self.log, docker=self.docker,
+                                          data_dir=self.data_dir)
+
+    def test_a_restore_publishes_the_copy_again(self):
+        self.assertTrue(self.restored({"static_site": {"sandboxed": True, "files": 4}}))
+        for rel, body in SITE.items():
+            self.assertEqual(self.served(rel), body)
+        self.assertFalse(os.path.exists(os.path.join(self.live(), "unsandboxed")))
+        self.assertTrue(os.path.isfile(os.path.join(self.live(), static_site.PAGES_FILE)))
+        self.assertEqual(static_site.status(self.data_dir, self.docker)["serving"], True)
+        self.assertTrue(any("at the root again" in m for m in self.logged))
+
+    def test_only_a_backup_that_says_unsandboxed_is_served_so(self):
+        self.assertTrue(self.restored({"static_site": {"sandboxed": False}}))
+        self.assertTrue(os.path.exists(os.path.join(self.live(), "unsandboxed")))
+
+    def test_any_other_word_is_sandboxed(self):
+        for value in ("no", 0, None):
+            with self.subTest(value=value):
+                self.assertTrue(self.restored({"static_site": {"sandboxed": value}}))
+                self.assertFalse(os.path.exists(os.path.join(self.live(), "unsandboxed")))
+                shutil.rmtree(os.path.join(self.tmp, "staging"))
+
+    def test_a_backup_that_does_not_say_it_holds_one_publishes_nothing(self):
+        self.assertFalse(self.restored({}))
+        self.assertIsNone(self.live())
+
+    def test_a_name_wordpress_has_does_not_stop_the_restore(self):
+        # The backup was of that state; `site status` goes on warning.
+        self.assertTrue(self.restored({"static_site": {"sandboxed": True}},
+                                      sites="/\n/about/\n"))
+        self.assertEqual(static_site.status(self.data_dir, self.docker)["collisions"], ["about"])
+
+    def test_a_copy_with_a_script_is_a_warning_and_no_site(self):
+        self.assertFalse(self.restored({"static_site": {"sandboxed": True}},
+                                       **{"shell.php": "<?php"}))
+        self.assertIsNone(self.live())
+        self.assertTrue(any(m.startswith("WARNING: the backup's static site was not put back")
+                            and "shell.php" in m and "onionpress site publish" in m
+                            for m in self.logged), self.logged)
+
+    def test_an_older_image_is_a_warning_and_no_failure(self):
+        os.unlink(os.path.join(self.stub_dir, "conf"))
+        staging = os.path.join(self.tmp, "staging")
+        tree(os.path.join(staging, static_site.BACKUP_DIR), SITE)
+        self.assertFalse(backup.restore_static_site(
+            staging, {"static_site": {"sandboxed": True}}, self.log, docker=self.docker,
+            data_dir=self.data_dir))
+        self.assertTrue(any("was not put back" in m for m in self.logged))
+
+    def test_who_takes_it_and_who_never_does(self):
+        cli_src = _read_src("cli.py")
+        owner = cli_src[cli_src.index("    def cmd_backup("):cli_src.index("    def cmd_restore_check(")]
+        self.assertIn("include_static_site=take_site", owner)
+        page = cli_src[cli_src.index("def cmd_settings_page_backup("):
+                       cli_src.index("def cmd_settings_page_restore(")]
+        self.assertIn("include_static_site=False", page)
+        backup_src = _read_src("backup.py")
+        in_place = backup_src[backup_src.index("def restore_from_backup("):
+                              backup_src.index("def _restore_backup_key(")]
+        self.assertIn("static_site_too=not through_wordpress", in_place)
+        artifacts = backup_src[backup_src.index("def restore_container_artifacts("):
+                               backup_src.index("# ─── Restoring OnionHome's name registry")]
+        self.assertLess(artifacts.index("if static_site_too:"),
+                        artifacts.index("restore_static_site(staging, metadata"))
+        self.assertIn("STATIC_SITE_THROUGH_WORDPRESS_NOTE", artifacts)
+
+
+def _read_src(name):
+    with open(os.path.join(os.path.dirname(os.path.abspath(static_site.__file__)), name),
+              encoding="utf-8") as f:
+        return f.read()
 
 
 class TestStatus(Sandbox):

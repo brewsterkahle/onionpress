@@ -130,6 +130,14 @@ class _MacBackupUI(ui_client.BackupUI):
             return None
         return username, password
 
+    def ask_static_site(self, facts):
+        choice = self.app.show_native_alert(
+            "Include the Static Site?",
+            ui_client.static_site_backup_question(facts) + "\n\n"
+            + ui_client.STATIC_SITE_BACKUP_DETAIL,
+            buttons=["Include", "Leave Out", "Cancel"], default_button=0, cancel_button=2)
+        return {0: True, 1: False}.get(choice)
+
     def choose_output(self, facts):
         panel = AppKit.NSSavePanel.savePanel()
         panel.setTitle_("Save Backup")

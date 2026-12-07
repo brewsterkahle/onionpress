@@ -822,12 +822,20 @@ class OnionPressCLI:
         return result.returncode
 
     def cmd_backup(self, password: str, output_path: str = None, username: str = None,
-                   *, check: bool = False, json_output: bool = False) -> int:
+                   *, check: bool = False, json_output: bool = False,
+                   static_site: str = None) -> int:
         """Create a backup. `--check` verifies the credentials and says
         what the backup would be ({"ok": true, "filename", "output",
-        "address", "username"}) without making one: the menubar's Backup...
-        asks that before its save panel."""
+        "address", "username", and "static_site" when there is one) without making one: the
+        menubar's Backup... asks that before its save panel.
+
+        A static site at the root (`onionpress site publish`) goes into
+        the backup when the owner says so: *static_site* "yes" or "no"
+        (--static-site). Not said: the check's "static_site" (its files
+        and bytes; None without one) has a UI ask, a terminal is asked
+        here, and a run that can ask nobody takes it and says so."""
         from . import confirm as _confirm
+        from . import static_site as _static_site
         from .backup import (create_backup, backup_filename, verify_wp_admin,
                              get_admin_username, unchecked_notes, served_onion_address)
         if not username:
@@ -846,10 +854,23 @@ class OnionPressCLI:
             if not check:
                 os.makedirs(backups_dir, exist_ok=True)
             output_path = os.path.join(backups_dir, filename)
+        site = _static_site.backup_facts(self.paths.data_dir, self.docker)
         if check:
             return _confirm.answer_ok(
-                json_output, text=f"OK: {username} verified; the backup would be {output_path}",
-                filename=filename, output=output_path, address=addr, username=username)
+                json_output, text=f"OK: {username} verified; the backup would be {output_path}"
+                + (f"\n{static_site_question(site)}" if site and not static_site else ""),
+                filename=filename, output=output_path, address=addr, username=username,
+                **({"static_site": site} if site else {}))
+        take_site = False
+        if site:
+            if static_site in ("yes", "no"):
+                take_site = static_site == "yes"
+            elif not json_output and sys.stdin.isatty() and sys.stderr.isatty():
+                take_site = ask_static_site(site)
+            else:
+                take_site = True
+                print("The static site at the root goes into this backup "
+                      "(--static-site no leaves it out).", file=sys.stderr)
         try:
             metadata = create_backup(
                 onion_address=addr,
@@ -866,6 +887,7 @@ class OnionPressCLI:
                 include_hub_data=True,
                 include_host_secrets=True,
                 include_onion_key=True,
+                include_static_site=take_site,
             )
         except Exception as e:
             self.log(f"Backup failed: {e}")
@@ -884,7 +906,13 @@ class OnionPressCLI:
             size = os.path.getsize(output_path)
         except OSError:
             size = 0
-        return _confirm.answer_ok(json_output, output=output_path, bytes=size, notes=notes)
+        in_backup = isinstance(metadata, dict) and isinstance(metadata.get("static_site"), dict)
+        if site:
+            print("The static site is in the backup." if in_backup
+                  else "The static site is NOT in the backup.")
+        site_fact = {"static_site": "included" if in_backup else "left-out"} if site else {}
+        return _confirm.answer_ok(json_output, output=output_path, bytes=size, **site_fact,
+                                  notes=notes)
 
     def cmd_restore_check(self, password: str, backup_path: str, hub_recovery_key: str,
                           confirmed, json_output: bool) -> int:
@@ -1605,6 +1633,9 @@ def cmd_settings_page_backup(output_path: str, password: str, data_dir: str,
             get_admin_username(data_dir=data_dir, log=log, docker=docker),
             password, output_path, __version__, log, docker=docker,
             include_hub_data=False, include_host_secrets=False,
+            # Nobody to ask, and a static site is the host's to publish:
+            # the page's restore would not put it back.
+            include_static_site=False,
             include_onion_key=False)
     except SettingsPageBackupRefused as e:
         return _confirm.answer_error(e, json_output, code=_confirm.EXIT_REFUSED)
@@ -2007,7 +2038,27 @@ def _add_backup(sub, name):
         "-o", "--output", dest="output_opt", metavar="OUTPUT",
         help="Output path, for use without the positional password")
     p.add_argument("--user", help="WP admin username (default: auto-resolve)")
+    p.add_argument(
+        "--static-site", choices=("yes", "no"),
+        help="Whether a static site at the root (`onionpress site publish`) goes "
+             "into the backup. Not said: asked at a terminal, else it goes in")
     _confirm.add_arguments(p)
+
+
+def static_site_question(site):
+    """The backup's one optional part, as a question (ui_client's wording)."""
+    from .ui_client import static_site_backup_question
+    return static_site_backup_question(site)
+
+
+def ask_static_site(site) -> bool:
+    """Ask at the terminal; Enter is yes."""
+    print(f"{static_site_question(site)} [Y/n] ", end="", file=sys.stderr, flush=True)
+    try:
+        answer = sys.stdin.readline()
+    except (OSError, KeyboardInterrupt):
+        answer = ""
+    return answer.strip().lower() not in ("n", "no")
 
 
 def _run_backup(run):
@@ -2018,7 +2069,8 @@ def _run_backup(run):
     if not password:
         return _confirm.answer_error("a password is required", args.json)
     return _cli(run).cmd_backup(password, args.output_opt or args.output, args.user,
-                                check=args.check, json_output=args.json)
+                                check=args.check, json_output=args.json,
+                                static_site=args.static_site)
 
 
 def _add_restore(sub, name):

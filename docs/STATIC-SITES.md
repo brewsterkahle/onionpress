@@ -111,10 +111,35 @@ wp-admin. There is no switch to keep a static site out of the archive.
 Not archived: files no page shows (a linked PDF or download), and pages
 past the 20,000.
 
+## In a backup
+
+When a static site is published, a backup asks whether to put a copy of
+it in as well: a dialog in the menubar app and the Linux tray (Include,
+Leave Out, Cancel), a `[Y/n]` question from `onionpress backup` at a
+terminal. A script says it up front:
+
+```
+onionpress backup --static-site yes|no
+```
+
+A backup that can ask nobody (no terminal, no flag) takes the site and
+says so. The finished backup says whether the site is in it.
+
+A restore of a backup that holds the site (`onionpress restore`, Restore…
+in the app) publishes it again at the root, with every check a publish
+makes on the folder, sandboxed unless the backup was of an unsandboxed
+site. If it cannot be published (an older WordPress image, say) the rest
+of the restore stands and a warning says to publish the site again.
+
+The copy is the live site's files. The older publishes kept for
+`rollback` are not in a backup.
+
+The backup made from the Settings page in wp-admin never holds the static
+site and its restore never publishes one: a static site is published only
+from the computer OnionPress runs on.
+
 ## What it does not do yet
 
-- **Backups** do not hold the static site. It is a copy of your folder;
-  after a restore on another computer, publish it again.
 - Dot-folders are never served, so `/.well-known/` is not available.
 
 ## For tools that publish to OnionPress

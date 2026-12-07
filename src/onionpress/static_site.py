@@ -107,6 +107,13 @@ PRUNE_SCRIPT = (
     '[ "$keep" = yes ] || rm -rf -- "$d"; done'
 )
 LIVE_SCRIPT = 'readlink ' + VOLUME_DIR + '/current 2>/dev/null || true'
+# What a backup asks of the live generation: is it there, and how served.
+SANDBOX_SCRIPT = (
+    'c=' + VOLUME_DIR + '/current; [ -f "$c/site/index.html" ] || exit 1; '
+    'if [ -f "$c/unsandboxed" ]; then echo unsandboxed; else echo sandboxed; fi'
+)
+# The folder of a backup that holds the site's files (backup.stage_static_site).
+BACKUP_DIR = "static-site"
 
 
 class PublishRefused(Exception):
@@ -443,18 +450,24 @@ def new_generation_id(now=None):
     return now.strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(4)
 
 
-def publish(src_dir, data_dir, docker, log, *, unsandboxed=False, check=False, now=None):
+def publish(src_dir, data_dir, docker, log, *, unsandboxed=False, check=False, now=None,
+            restoring=False):
     """Publish the folder *src_dir* as the site at the root. Returns the
     new generation's record (with "skipped"); with *check*, what it would
     be, nothing changed. Raises PublishRefused (the folder), Unavailable
-    (the site), RuntimeError (the handoff failed; the old site stays)."""
+    (the site), RuntimeError (the handoff failed; the old site stays).
+
+    *restoring* (a backup's copy of the site, restore_from_backup): the
+    folder gets every check, but a top-level name a WordPress site or user
+    has is not a refusal. The backup was of that state, and `site status`
+    warns of it as before."""
     found = scan(src_dir)
     require_serving(docker)
     if root_site_is_wordpress(docker):
         raise PublishRefused([
             "this install's front page is WordPress's main site "
             "(onionpress_root_site); a static site would replace it"])
-    hidden = collisions(found.top_level, wordpress_root_names(docker))
+    hidden = [] if restoring else collisions(found.top_level, wordpress_root_names(docker))
     if hidden:
         raise PublishRefused(
             [f"{name}: WordPress has a site or a user at /{name}/, which this would hide"
@@ -489,6 +502,38 @@ def publish(src_dir, data_dir, docker, log, *, unsandboxed=False, check=False, n
     log(f"site: published generation {gen_id} ({len(found.files)} files, "
         f"{found.bytes} bytes, {'sandboxed' if not unsandboxed else 'unsandboxed'})")
     return {**record, "skipped": found.skipped}
+
+
+# ---- in a backup ----
+
+def backup_facts(data_dir, docker):
+    """The static site a backup made now could hold: {"files", "bytes"
+    (None when this install's record does not know the live generation),
+    "sandboxed"}, or None when no static site is being served or the site
+    cannot be asked."""
+    if not docker.container_running(wp_files.WP_CONTAINER):
+        return None
+    r = _as_www_data(docker, SANDBOX_SCRIPT)
+    answer = (r.stdout or "").strip()
+    if not r.ok or answer not in ("sandboxed", "unsandboxed"):
+        return None
+    live = live_generation(read_state(data_dir)) or {}
+    link = (_as_www_data(docker, LIVE_SCRIPT).stdout or "").strip()
+    known = bool(live) and link == f"generations/{live['id']}"
+    return {
+        "files": live.get("files") if known else None,
+        "bytes": live.get("bytes") if known else None,
+        "sandboxed": answer == "sandboxed",
+    }
+
+
+def backup_tar_argv():
+    """The `exec` arguments (for Docker.popen) that stream the live
+    generation's files as a tar, read as www-data. The backup unpacks it
+    as plain files only (backup.stage_static_site)."""
+    return (wp_files.exec_args("tar", "-cf", "-")
+            + ["--hard-dereference", "--ignore-failed-read",
+               "-C", VOLUME_DIR + "/current/site", "."])
 
 
 def rollback(gen_id, data_dir, docker, log):

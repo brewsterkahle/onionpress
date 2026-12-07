@@ -444,6 +444,29 @@ class BackupUI:
         answer (filename, output, address, username)."""
         raise NotImplementedError
 
+    def ask_static_site(self, facts: dict) -> Optional[bool]:
+        """Whether the static site at the root goes into the backup: True,
+        False, or None for Cancel (no backup). *facts* is the check's
+        "static_site"; the wording is static_site_backup_question's."""
+        raise NotImplementedError
+
+
+def static_site_backup_question(site: dict) -> str:
+    """The one wording of the backup's question about a static site
+    (the CLI's terminal prompt, the menubar's and the tray's dialogs)."""
+    size = ""
+    files, nbytes = site.get("files"), site.get("bytes")
+    if isinstance(files, int) and isinstance(nbytes, int):
+        size = f" ({files:,} files, {nbytes / (1024 * 1024):.1f} MB)"
+    return ("A static site is published at the root of this site's address"
+            f"{size}. Put a copy of it in the backup as well?")
+
+
+STATIC_SITE_BACKUP_DETAIL = (
+    "With it, a restore puts the static site back. Without it, the backup "
+    "holds WordPress only and the static site has to be published again "
+    "from its folder.")
+
 
 class BackupPlan(NamedTuple):
     """What the check established: the real run is run_backup."""
@@ -481,10 +504,17 @@ def plan_backup(launcher: Launcher, ui: BackupUI, *, default_user: str = "",
         problem = (ans or {}).get("error") or launcher_failure(
             out, err, "Could not verify the credentials")
         log(f"Backup: credential verification failed: {problem}")
+    site_args = []
+    if isinstance(ans.get("static_site"), dict):
+        take = ui.ask_static_site(ans["static_site"])
+        if take is None:
+            return None
+        site_args = ["--static-site", "yes" if take else "no"]
     output = ui.choose_output(ans)
     if output is None:
         return None
     args = ["backup", "--json", *(["-o", output] if output else []), *user_args]
+    args += site_args
     return BackupPlan(args, env, ans.get("username") or username or "", ans)
 
 
@@ -498,6 +528,10 @@ def backup_done_message(answer: dict, plan: Optional[BackupPlan] = None) -> str:
     size = answer.get("bytes")
     if size:
         msg += f" ({size / (1024 * 1024):.1f} MB)"
+    if answer.get("static_site") == "included":
+        msg += "\n\nThe static site is in the backup."
+    elif answer.get("static_site") == "left-out":
+        msg += "\n\nThe static site is not in the backup."
     for note in answer.get("notes") or []:
         msg += "\n\n" + note
     return msg
