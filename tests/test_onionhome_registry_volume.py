@@ -500,9 +500,12 @@ class TestMove(MoveCase):
 
     def test_the_new_registry_holds_only_valid_rows_and_its_own_schema(self):
         self.make_registry(extra_sql=(
-            "INSERT INTO onionnames VALUES ('a b', 'a b', '%s', 'x', NULL)" % ALICE,
-            "INSERT INTO onionnames VALUES ('carol', 'carol', 'carol.onion', 'x', NULL)",
-            "INSERT INTO onionnames VALUES ('dave1', 'dave1', '%s', 'yesterday', 7)" % BOB,
+            "INSERT INTO onionnames (name_lower, name, onionaddress, "
+            "registered_at, last_seen_at) VALUES ('a b', 'a b', '%s', 'x', NULL)" % ALICE,
+            "INSERT INTO onionnames (name_lower, name, onionaddress, "
+            "registered_at, last_seen_at) VALUES ('carol', 'carol', 'carol.onion', 'x', NULL)",
+            "INSERT INTO onionnames (name_lower, name, onionaddress, "
+            "registered_at, last_seen_at) VALUES ('dave1', 'dave1', '%s', 'yesterday', 7)" % BOB,
             "INSERT INTO dynamic_reservations VALUES ('caf%c3%a9', 'wp-pages', "
             "'2026-10-01T00:00:00Z')",
             "CREATE TABLE extra (x)",

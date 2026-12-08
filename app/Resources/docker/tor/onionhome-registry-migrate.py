@@ -510,9 +510,16 @@ def _read_registry(path):
             check = conn.execute("PRAGMA quick_check").fetchall()
             if check != [("ok",)]:
                 raise Unusable(f"SQLite finds it damaged ({str(check[0][0])[:120]})")
+            # The name lifecycle's columns (onionnames.LIFECYCLE_COLUMNS),
+            # where this registry has them; NULL where it does not. A
+            # tombstone (expired_at) must come through, or a restore would
+            # make an expired name live again.
+            lifecycle = [c if c in columns else "NULL"
+                         for c in onionnames.LIFECYCLE_COLUMNS]
             names, left_out = [], 0
-            for name, address, registered, seen in conn.execute(
-                    "SELECT name, onionaddress, registered_at, last_seen_at FROM onionnames"):
+            for name, address, registered, seen, *stages in conn.execute(
+                    "SELECT name, onionaddress, registered_at, last_seen_at, "
+                    + ", ".join(lifecycle) + " FROM onionnames"):
                 if not (isinstance(name, str) and onionnames.validate_name(name)[0]
                         and isinstance(address, str)
                         and onionnames._ONION_RE.fullmatch(address)):
@@ -522,7 +529,9 @@ def _read_registry(path):
                     registered = now
                 if not (isinstance(seen, str) and _TIME_RE.fullmatch(seen)):
                     seen = None
-                names.append((name.lower(), name, address, registered, seen))
+                stages = [v if isinstance(v, str) and _TIME_RE.fullmatch(v) else None
+                          for v in stages]
+                names.append((name.lower(), name, address, registered, seen, *stages))
             reservations = []
             if "dynamic_reservations" in tables:
                 try:
@@ -551,8 +560,9 @@ def _write_registry(path, names, reservations):
         conn.execute("BEGIN")
         conn.executemany(
             "INSERT OR IGNORE INTO onionnames "
-            "(name_lower, name, onionaddress, registered_at, last_seen_at) "
-            "VALUES (?, ?, ?, ?, ?)", names)
+            "(name_lower, name, onionaddress, registered_at, last_seen_at, "
+            + ", ".join(onionnames.LIFECYCLE_COLUMNS) + ") VALUES (?, ?, ?, ?, ?, "
+            + ", ".join("?" * len(onionnames.LIFECYCLE_COLUMNS)) + ")", names)
         conn.executemany(
             "INSERT OR IGNORE INTO dynamic_reservations "
             "(name_lower, source, refreshed_at) VALUES (?, ?, ?)", reservations)

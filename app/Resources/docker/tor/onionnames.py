@@ -7,7 +7,12 @@ display case preserved.
 
 Design notes:
 - Atomic register — no reservation on /suggest or /check.
-- Names are sticky forever; no liveness-based recycling. Explicit /release only.
+- Names are sticky once their site has gone live; no liveness-based
+  recycling and no name is ever handed to another address. A name whose
+  site never went live (the hub never knew its address and the site never
+  served it) expires after a grace period and stays as a tombstone, held
+  for its own address only: see "Names That Never Went Live" below.
+  Explicit /release frees a name.
 - Reserved names come from two layers: a hardcoded set (this module) and a
   dynamic table populated from the onionpress.org WordPress page slugs.
 - Schema designed so a /lookup can serve on every request without touching the
@@ -30,7 +35,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # ---------------------------------------------------------------------------
 # Paths & constants
@@ -132,7 +137,11 @@ CREATE TABLE IF NOT EXISTS onionnames (
     name          TEXT NOT NULL,
     onionaddress  TEXT NOT NULL,
     registered_at TEXT NOT NULL,
-    last_seen_at  TEXT
+    last_seen_at  TEXT,
+    live_at       TEXT,
+    unseen_since  TEXT,
+    checked_at    TEXT,
+    expired_at    TEXT
 );
 CREATE INDEX IF NOT EXISTS onionnames_by_address
     ON onionnames (onionaddress);
@@ -154,8 +163,23 @@ def db_connect(path=DB_PATH):
     return conn
 
 
+# The name lifecycle's columns (see "Names That Never Went Live"), added to
+# a registry made before them. All NULL for an existing row: not known to
+# have gone live, never checked, not expired.
+LIFECYCLE_COLUMNS = ("live_at", "unseen_since", "checked_at", "expired_at")
+
+
 def db_init(conn):
     conn.executescript(SCHEMA)
+    have = {row[1] for row in conn.execute("PRAGMA table_info(onionnames)")}
+    for column in LIFECYCLE_COLUMNS:
+        if column not in have:
+            try:
+                conn.execute(f"ALTER TABLE onionnames ADD COLUMN {column} TEXT")
+            except sqlite3.OperationalError as e:
+                # Another request's db_init added it first.
+                if "duplicate column" not in str(e):
+                    raise
     conn.commit()
 
 
@@ -234,15 +258,18 @@ def check_name(conn, name):
 
 
 def lookup_name(conn, name):
-    """Look up an onionname. Case-insensitive. Returns a dict or None."""
+    """Look up an onionname. Case-insensitive. Returns a dict, or None for
+    a name nobody holds or one that expired (check_name still calls an
+    expired name taken)."""
     if not isinstance(name, str) or not name:
         return None
     row = conn.execute(
         "SELECT name, onionaddress, registered_at, last_seen_at "
-        "FROM onionnames WHERE name_lower = ?",
+        "FROM onionnames WHERE name_lower = ? AND expired_at IS NULL",
         (name.lower(),)
     ).fetchone()
     if row is None:
+        # Unknown, or expired: a tombstone points nowhere, and stays taken.
         return None
     return {
         "onionname": row["name"],
@@ -255,6 +282,7 @@ def lookup_name(conn, name):
 
 # Names one address may hold (issue #391): registration is free and
 # self-signed, so without a cap one key could take every name there is.
+# Expired names (tombstones) count: they are still the address's.
 MAX_NAMES_PER_ADDRESS = int(os.environ.get("ONIONHOME_MAX_NAMES_PER_ADDRESS", "10"))
 
 
@@ -268,6 +296,9 @@ def register_name(conn, name, onionaddress):
         holds MAX_NAMES_PER_ADDRESS names already)
     and `alternatives` is a list of 3 candidate names (only for 'taken'/
     'reserved').
+
+    An expired name is taken for every other address; its own address gets
+    it back (True, None, None) with a fresh grace period.
     """
     if not _ONION_RE.fullmatch(onionaddress or ""):
         return False, "invalid_address", None
@@ -275,6 +306,9 @@ def register_name(conn, name, onionaddress):
     ok, reason = validate_name(name)
     if not ok:
         return False, reason, None
+
+    if _revive_expired(conn, name, onionaddress):
+        return True, None, None
 
     if is_reserved(conn, name):
         # Brand exception: onionhome / onionheaven are reserved against
@@ -326,12 +360,278 @@ def release_name(conn, name, onionaddress):
     return True, None
 
 
+def _revive_expired(conn, name, onionaddress):
+    """Give an expired name back to the address it expired from. True if
+    it did. Its grace period starts again (last_seen_at), its run of "not
+    live" checks is forgotten."""
+    cur = conn.execute(
+        "UPDATE onionnames SET expired_at = NULL, unseen_since = NULL, "
+        "checked_at = NULL, last_seen_at = ? "
+        "WHERE name_lower = ? AND onionaddress = ? AND expired_at IS NOT NULL",
+        (_utcnow(), name.lower(), onionaddress)
+    )
+    conn.commit()
+    if cur.rowcount:
+        log(f"expired name {name.lower()} taken back by its own address")
+        return True
+    return False
+
+
 def touch_last_seen(conn, onionaddress):
+    """The address asked again for a name it holds (an idempotent register,
+    such as the name-sync plugin's daily pass from an installed WordPress):
+    its names' grace periods start again and their runs of "not live"
+    checks end."""
     conn.execute(
-        "UPDATE onionnames SET last_seen_at = ? WHERE onionaddress = ?",
+        "UPDATE onionnames SET last_seen_at = ?, unseen_since = NULL "
+        "WHERE onionaddress = ? AND expired_at IS NULL",
         (_utcnow(), onionaddress)
     )
     conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Names That Never Went Live
+# ---------------------------------------------------------------------------
+#
+# Setup registers a name before WordPress is installed, so some names point
+# at sites that never came to be. Such a name expires; every other name is
+# kept for good:
+#
+# - Went live (live_at): the OnionHeaven hub knows the address (any row,
+#   online, taken over or unregistered: nothing registers with the hub
+#   before WordPress is installed), or the site itself served the name's
+#   page (http://<address>/<name>/ answered 2xx, which needs an installed
+#   WordPress). Once seen, a name never expires, whatever happens later.
+# - Never went live: past NAME_GRACE_DAYS since the owner last asked for
+#   it (last_seen_at: registration, or an idempotent register again), and
+#   every check for NAME_CONFIRM_DAYS has been a definite "no" (the hub
+#   answered 404 and the site served nothing). A hub that cannot be asked
+#   is never a "no" (unseen_since stays as it was).
+# - Expired (expired_at) is a tombstone: lookups find nothing, check_name
+#   and every other address still get "taken", the address keeps counting
+#   it against MAX_NAMES_PER_ADDRESS, and only its own address can take it
+#   back (register_name) or free it (release_name). No name is ever handed
+#   from one address to another except through an explicit release.
+# - The brands' own names (BRAND_NAMES on their canonical addresses) are
+#   never checked.
+#
+# ONIONHOME_EXPIRE_UNUSED_NAMES=no keeps the checks but expires nothing
+# (log only: "would expire").
+
+NAME_GRACE_DAYS = 90
+NAME_CONFIRM_DAYS = 14
+NAME_RECHECK_SECONDS = 24 * 3600
+EXPIRY_PASS_INTERVAL = 3600
+EXPIRY_FIRST_PASS_DELAY = 600          # let Tor bootstrap after a start
+EXPIRY_MAX_CHECKS_PER_PASS = 20
+EXPIRY_CHECK_TIMEOUT = 60
+
+# The OnionHeaven hub, asked GET /status/<address> on its API port.
+HUB_ADDRESS = BRAND_NAMES["onionheaven"]
+HUB_API_PORT = 8083
+
+WENT_LIVE = "live"
+NOT_LIVE = "not-live"
+UNKNOWN = "unknown"
+
+_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def expiry_enforced():
+    """False only for an exact ONIONHOME_EXPIRE_UNUSED_NAMES=no."""
+    return os.environ.get("ONIONHOME_EXPIRE_UNUSED_NAMES", "").strip().lower() != "no"
+
+
+def _iso(dt):
+    return dt.astimezone(timezone.utc).strftime(_TIME_FORMAT)
+
+
+def _is_brand_owner(name_lower, onionaddress):
+    return BRAND_NAMES.get(name_lower) == onionaddress
+
+
+def _tor_get_status(url, timeout=EXPIRY_CHECK_TIMEOUT, runner=None):
+    """HTTP status of a GET through Tor's SOCKS port, or None when there
+    was no answer. `runner(args, timeout) -> (rc, stdout)` as in
+    forward_via_tor."""
+    args = [
+        "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
+        "--max-time", str(timeout),
+        "--socks5-hostname", "127.0.0.1:9050",
+        url,
+    ]
+    if runner is None:
+        def runner(a, to):
+            try:
+                r = subprocess.run(a, capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", timeout=to)
+                return r.returncode, r.stdout or ""
+            except (OSError, subprocess.TimeoutExpired):
+                return -1, ""
+    rc, out = runner(args, timeout + 5)
+    out = (out or "").strip()
+    if rc != 0 or not out.isdigit() or out == "000":
+        return None
+    return int(out)
+
+
+def hub_knows_address(onionaddress, runner=None):
+    """True if the hub has a row for the address, False if it said it has
+    none (404), None if it could not be asked or gave another answer."""
+    status = _tor_get_status(
+        f"http://{HUB_ADDRESS}:{HUB_API_PORT}/status/{onionaddress}", runner=runner)
+    if status == 200:
+        return True
+    if status == 404:
+        return False
+    return None
+
+
+def site_serves_name(onionaddress, name, runner=None):
+    """True if the site answered its name's page with a 2xx: an installed
+    WordPress (one still being set up redirects to its installer)."""
+    status = _tor_get_status(f"http://{onionaddress}/{name}/", runner=runner)
+    return status is not None and 200 <= status < 300
+
+
+def check_went_live(name, onionaddress, runner=None):
+    """WENT_LIVE, NOT_LIVE (the hub said no and the site served nothing) or
+    UNKNOWN (the hub could not say, and the site served nothing)."""
+    hub = hub_knows_address(onionaddress, runner=runner)
+    if hub is True:
+        return WENT_LIVE
+    if site_serves_name(onionaddress, name, runner=runner):
+        return WENT_LIVE
+    return NOT_LIVE if hub is False else UNKNOWN
+
+
+def expiry_candidates(conn, now, limit=EXPIRY_MAX_CHECKS_PER_PASS):
+    """Names to check now: not known to have gone live, not expired, old
+    enough that their confirmation window has begun, and not checked within
+    NAME_RECHECK_SECONDS. Least recently checked first."""
+    window_opens = _iso(now - timedelta(days=NAME_GRACE_DAYS - NAME_CONFIRM_DAYS))
+    recheck = _iso(now - timedelta(seconds=NAME_RECHECK_SECONDS))
+    rows = conn.execute(
+        "SELECT name_lower, name, onionaddress FROM onionnames "
+        "WHERE live_at IS NULL AND expired_at IS NULL "
+        "AND COALESCE(last_seen_at, registered_at) <= ? "
+        "AND (checked_at IS NULL OR checked_at <= ?) "
+        "ORDER BY checked_at IS NOT NULL, checked_at, registered_at",
+        (window_opens, recheck)
+    ).fetchall()
+    out = []
+    for row in rows:
+        if _is_brand_owner(row["name_lower"], row["onionaddress"]):
+            continue
+        out.append((row["name_lower"], row["name"], row["onionaddress"]))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def record_check(conn, name_lower, onionaddress, result, now, enforce=None):
+    """Apply one check's result. Returns what happened: 'live', 'expired',
+    'would-expire', 'pending', 'unknown', or 'gone' (the row changed
+    meanwhile: released, taken back, seen live)."""
+    if enforce is None:
+        enforce = expiry_enforced()
+    stamp = _iso(now)
+    row = conn.execute(
+        "SELECT COALESCE(last_seen_at, registered_at) AS since, unseen_since "
+        "FROM onionnames WHERE name_lower = ? AND onionaddress = ? "
+        "AND live_at IS NULL AND expired_at IS NULL",
+        (name_lower, onionaddress)
+    ).fetchone()
+    if row is None:
+        return "gone"
+    where = (" WHERE name_lower = ? AND onionaddress = ? "
+             "AND live_at IS NULL AND expired_at IS NULL")
+    key = (name_lower, onionaddress)
+
+    if result == WENT_LIVE:
+        conn.execute("UPDATE onionnames SET live_at = ?, unseen_since = NULL, "
+                     "checked_at = ?" + where, (stamp, stamp) + key)
+        conn.commit()
+        log(f"name {name_lower}: its site went live; kept for good")
+        return "live"
+
+    if result != NOT_LIVE:
+        conn.execute("UPDATE onionnames SET checked_at = ?" + where, (stamp,) + key)
+        conn.commit()
+        return "unknown"
+
+    unseen = row["unseen_since"] or stamp
+    due = (row["since"] <= _iso(now - timedelta(days=NAME_GRACE_DAYS))
+           and unseen <= _iso(now - timedelta(days=NAME_CONFIRM_DAYS)))
+    if due and enforce:
+        # Not if the owner asked for it again since it was read.
+        cur = conn.execute(
+            "UPDATE onionnames SET expired_at = ?, unseen_since = ?, checked_at = ?"
+            + where + " AND COALESCE(last_seen_at, registered_at) = ?",
+            (stamp, unseen, stamp) + key + (row["since"],))
+        conn.commit()
+        if not cur.rowcount:
+            return "gone"
+        log(f"name {name_lower}: expired (its site never went live; "
+            f"not live since {unseen}); kept as a tombstone for {onionaddress}")
+        return "expired"
+    conn.execute("UPDATE onionnames SET unseen_since = ?, checked_at = ?" + where,
+                 (unseen, stamp) + key)
+    conn.commit()
+    if due:
+        log(f"name {name_lower}: would expire (ONIONHOME_EXPIRE_UNUSED_NAMES=no)")
+        return "would-expire"
+    return "pending"
+
+
+def run_expiry_pass(db_path=DB_PATH, now=None, checker=check_went_live,
+                    enforce=None, limit=EXPIRY_MAX_CHECKS_PER_PASS):
+    """Check the due names once. The network checks run with no database
+    connection open. Returns {outcome: count}."""
+    if now is None:
+        now = datetime.now(timezone.utc)
+    conn = db_connect(db_path)
+    try:
+        db_init(conn)
+        due = expiry_candidates(conn, now, limit=limit)
+    finally:
+        conn.close()
+    counts = {}
+    for name_lower, name, onionaddress in due:
+        try:
+            result = checker(name, onionaddress)
+        except Exception as e:
+            log(f"name {name_lower}: check failed: {e}")
+            result = UNKNOWN
+        conn = db_connect(db_path)
+        try:
+            outcome = record_check(conn, name_lower, onionaddress, result,
+                                   now, enforce=enforce)
+        finally:
+            conn.close()
+        counts[outcome] = counts.get(outcome, 0) + 1
+    return counts
+
+
+def start_expiry_thread(db_path=DB_PATH, interval=EXPIRY_PASS_INTERVAL,
+                        first_delay=EXPIRY_FIRST_PASS_DELAY):
+    """Run run_expiry_pass every `interval` seconds in a daemon thread."""
+    def loop():
+        time.sleep(first_delay)
+        while True:
+            try:
+                counts = run_expiry_pass(db_path)
+                if counts:
+                    summary = ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+                    log(f"name expiry pass: {summary}")
+            except Exception as e:
+                log(f"name expiry thread error: {e}")
+            time.sleep(interval)
+
+    t = threading.Thread(target=loop, name="onionnames-expiry", daemon=True)
+    t.start()
+    return t
 
 
 # ---------------------------------------------------------------------------
@@ -603,6 +903,7 @@ def local_register(name, own_address, db_path=DB_PATH):
         existing = lookup_name(conn, name)
         if (existing and existing["onionaddress"] == own_address
                 and existing["onionname"].lower() == name.lower()):
+            touch_last_seen(conn, own_address)
             return 200, {
                 "onionname": existing["onionname"],
                 "onionaddress": own_address,

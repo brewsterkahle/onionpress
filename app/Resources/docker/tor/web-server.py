@@ -1161,6 +1161,9 @@ class OnionHeavenHandler(BaseHTTPRequestHandler):
             existing = onionnames.lookup_name(conn, name)
             if (existing and existing["onionaddress"] == onionaddress
                     and existing["onionname"].lower() == name.lower()):
+                # The owner is still about: its names' grace periods
+                # start again (onionnames, "Names That Never Went Live").
+                onionnames.touch_last_seen(conn, onionaddress)
                 self._send_json(200, {
                     "onionname": existing["onionname"],
                     "onionaddress": onionaddress,
@@ -2201,6 +2204,8 @@ def main():
             except Exception as e:
                 onionnames.log(f"startup refresh failed: {e}")
             onionnames.start_refresh_thread()
+            # Names whose sites never went live expire (as tombstones).
+            onionnames.start_expiry_thread()
         _start_analytics_cleanup_thread()
 
     # ThreadingHTTPServer: the register-local forward path can block up to
