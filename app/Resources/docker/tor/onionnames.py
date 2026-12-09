@@ -419,7 +419,7 @@ def touch_last_seen(conn, onionaddress):
 # ONIONHOME_EXPIRE_UNUSED_NAMES=no keeps the checks but expires nothing
 # (log only: "would expire").
 
-NAME_GRACE_DAYS = 90
+NAME_GRACE_DAYS = 30
 NAME_CONFIRM_DAYS = 14
 NAME_RECHECK_SECONDS = 24 * 3600
 EXPIRY_PASS_INTERVAL = 3600

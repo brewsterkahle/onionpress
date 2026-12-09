@@ -28,6 +28,8 @@ import onionnames  # noqa: E402
 ALICE = "a" * 56 + ".onion"
 BOB = "b" * 56 + ".onion"
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+GRACE = onionnames.NAME_GRACE_DAYS
+CONFIRM = onionnames.NAME_CONFIRM_DAYS
 
 
 def _iso(dt):
@@ -116,15 +118,16 @@ class TestWhenANameIsChecked(_DB):
 
     def test_at_most_once_a_day(self):
         self.add("alice")
-        self.check("alice", onionnames.NOT_LIVE, 80)
-        self.assertEqual(self.candidates(80.5), [])
-        self.assertEqual(self.candidates(81), ["alice"])
+        day = GRACE - CONFIRM + 4
+        self.check("alice", onionnames.NOT_LIVE, day)
+        self.assertEqual(self.candidates(day + 0.5), [])
+        self.assertEqual(self.candidates(day + 1), ["alice"])
 
     def test_never_once_live_or_expired(self):
         self.add("alice")
         self.add("bobby", BOB)
-        self.check("alice", onionnames.WENT_LIVE, 80)
-        for day in (80, 95):
+        self.check("alice", onionnames.WENT_LIVE, GRACE - CONFIRM)
+        for day in (GRACE - CONFIRM, GRACE + 1):
             self.check("bobby", onionnames.NOT_LIVE, day, address=BOB)
         self.assertIsNotNone(self.row("bobby")["expired_at"])
         self.assertEqual(self.candidates(400), [])
@@ -140,12 +143,14 @@ class TestExpiry(_DB):
 
     def test_a_name_never_seen_live_expires_after_grace_and_confirmation(self):
         self.add("alice")
-        self.assertEqual(self.check("alice", onionnames.NOT_LIVE, 80), "pending")
-        self.assertEqual(self.row("alice")["unseen_since"], _iso(_day(80)))
-        self.assertEqual(self.check("alice", onionnames.NOT_LIVE, 91), "pending",
-                         "past grace, but not yet 14 days of definite answers")
-        self.assertEqual(self.check("alice", onionnames.NOT_LIVE, 94), "expired")
-        self.assertEqual(self.row("alice")["expired_at"], _iso(_day(94)))
+        first = GRACE - CONFIRM + 4         # the window opened 4 days before
+        self.assertEqual(self.check("alice", onionnames.NOT_LIVE, first), "pending")
+        self.assertEqual(self.row("alice")["unseen_since"], _iso(_day(first)))
+        self.assertEqual(self.check("alice", onionnames.NOT_LIVE, GRACE + 1), "pending",
+                         "past grace, but not yet CONFIRM days of definite answers")
+        self.assertEqual(self.check("alice", onionnames.NOT_LIVE, first + CONFIRM),
+                         "expired")
+        self.assertEqual(self.row("alice")["expired_at"], _iso(_day(first + CONFIRM)))
 
     def test_an_old_name_first_checked_late_still_gets_its_confirmation_window(self):
         # The first pass after this change reaches names years old.

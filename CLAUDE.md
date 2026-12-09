@@ -1159,7 +1159,7 @@
 ## Names That Never Went Live Expire; No Name Changes Hands
 - **A name expires only when its site never went live**
   (`onionnames.run_expiry_pass`, OnionHome's `start_expiry_thread`): no
-  `live_at`, `NAME_GRACE_DAYS` (90) since the owner last asked for it
+  `live_at`, `NAME_GRACE_DAYS` (30) since the owner last asked for it
   (`last_seen_at`, renewed by an idempotent register), and
   `NAME_CONFIRM_DAYS` (14) of definite "no" answers (the hub's
   `GET /status/<address>` 404 and the site's `/<name>/` not a 2xx). A hub
