@@ -675,6 +675,15 @@
   live in `src/onionpress/app_commands.py`, shared by both platforms, never
   constructing `OnionPressCLI`. The browser never gets the login token.
   `tests/test_cli_app_commands.py`.
+- **`onionname set --rename-admin` renames the admin WordPress has, and
+  checks before it registers**: `setup_logic.rename_wp_user` takes the
+  user whose login is the old onionname, else the install's owner (user
+  1; the config's ONIONNAME is not always its login), and
+  `check_admin_rename` runs before anything is registered or recorded (a
+  rename that cannot be done changes nothing). `onionname release NAME`
+  gives a spare name back and refuses the site's own.
+  `TestRenameAdmin` in `tests/test_setup_through_the_cli.py`,
+  `TestOnionname` in `tests/test_cli_app_commands.py`.
 - **One open-logged-in implementation: `launcher_ops.open_onion`**
   (`open onion --json`, both UIs, #527): Tor Browser or an extension
   browser gets `login_target`'s file:// page, Brave the bare URL; a

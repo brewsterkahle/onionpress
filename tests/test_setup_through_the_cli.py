@@ -349,31 +349,98 @@ class TestRenameAdmin(Base):
         with open(self.config_file, "a") as f:
             f.write("ONIONNAME=alice\n")
 
+    def wp(self, returncode=0, stdout="", stderr=""):
+        self.calls = []
+        return mock.patch.object(
+            setup_logic, "_run_wp",
+            side_effect=lambda d, args, **k: self.calls.append((args, k)) or
+            mock.Mock(returncode=returncode, stdout=stdout, stderr=stderr))
+
     def test_logins_on_stdin_never_in_the_code(self):
-        calls = []
-        with mock.patch.object(setup_logic, "_run_wp",
-                               side_effect=lambda d, args, **k: calls.append((args, k)) or
-                               mock.Mock(returncode=0)):
-            self.assertTrue(setup_logic.rename_wp_user("alice", "bob-2", docker=object(),
-                                                       log=self.logs.append))
-        [(args, kw)] = calls
-        self.assertEqual(args, ["eval", setup_logic.WP_RENAME_USER_PHP])
-        self.assertEqual(kw["input"], "alice\nbob-2")
+        with self.wp(stdout="Renamed: alice\n"):
+            result = setup_logic.rename_wp_user("alice", "bob-2", docker=object(),
+                                                log=self.logs.append)
+        self.assertEqual(result, setup_logic.AdminRename(True, "alice", ""))
+        [(args, kw)] = self.calls
+        self.assertEqual(args, ["eval", setup_logic.WP_RENAME_USER_PHP, "--url=http://localhost/"])
+        self.assertEqual(kw["input"], "alice\nbob-2\nrename")
         self.assertNotIn("alice", setup_logic.WP_RENAME_USER_PHP)
         for needed in ("$wpdb->update($wpdb->users", "clean_user_cache", '"site_admins"',
                        'get_user_by("login", $new)'):
             self.assertIn(needed, setup_logic.WP_RENAME_USER_PHP)
 
+    def test_the_owner_is_renamed_when_no_user_has_the_old_name(self):
+        """2026-12-11: ONIONNAME=alice beside an admin `testfa` (the name
+        changed after setup without the rename): "no such user"."""
+        php = setup_logic.WP_RENAME_USER_PHP
+        lookup = php[php.index("$u = "):php.index("$was = ")]
+        self.assertIn('get_user_by("login", $old)', lookup)
+        self.assertIn('get_user_by("id", 1)', lookup)
+        self.assertIn("is_super_admin($owner->ID)", lookup)
+        self.assertIn('user_can($owner, "manage_options")', lookup)
+        # The super admins' list follows the login that was found, not the
+        # name the config had.
+        self.assertIn("array_search($was, $admins, true)", php)
+        self.assertNotIn("array_search($old", php)
+        with self.wp(stdout="Renamed: testfa\n"):
+            result = setup_logic.rename_wp_user("alice", "alice-4929", docker=object(),
+                                                log=self.logs.append)
+        self.assertEqual((result.ok, result.login), (True, "testfa"))
+        self.assertIn("WordPress admin renamed: 'testfa' -> 'alice-4929'", self.logs)
+
+    def test_the_check_changes_nothing(self):
+        php = setup_logic.WP_RENAME_USER_PHP
+        self.assertLess(php.index('if ($mode !== "rename") {'), php.index("$wpdb->update("))
+        with self.wp(stdout="Owner: testfa\n"):
+            result = setup_logic.check_admin_rename("alice", "bob-2", docker=object(),
+                                                    log=self.logs.append)
+        self.assertEqual(result, setup_logic.AdminRename(True, "testfa", ""))
+        self.assertEqual(self.calls[0][1]["input"], "alice\nbob-2\ncheck")
+
+    def test_the_reason_is_the_last_line_not_the_first_warning(self):
+        stderr = ('[12-Dec-2026 01:14:13 UTC] PHP Warning:  Undefined array key "HTTP_HOST" in '
+                  "phar:///usr/local/bin/wp/vendor/wp-cli/wp-cli/php/WP_CLI/Runner.php(1334) : "
+                  "eval()'d code(127) : eval()'d code on line 1\n" + "x" * 300 + "\n"
+                  "Error: another WordPress user already has the login 'bob-2'\n")
+        with self.wp(returncode=1, stderr=stderr):
+            result = setup_logic.rename_wp_user("alice", "bob-2", docker=object(),
+                                                log=self.logs.append)
+        self.assertEqual(result, setup_logic.AdminRename(
+            False, "", "another WordPress user already has the login 'bob-2'"))
+        self.assertIn("another WordPress user already has the login", self.logs[-1])
+        self.assertNotIn("HTTP_HOST", self.logs[-1])
+
+    def test_a_login_the_container_made_up_is_not_shown(self):
+        with self.wp(stdout="Renamed: <script>\x1b[31m\n"):
+            result = setup_logic.rename_wp_user("alice", "bob-2", docker=object(),
+                                                log=self.logs.append)
+        self.assertEqual((result.ok, result.login), (True, ""))
+
     def test_invalid_names_never_reach_wordpress(self):
         with mock.patch.object(setup_logic, "_run_wp") as wp:
-            self.assertFalse(setup_logic.rename_wp_user("alice", "x'; DROP", docker=object(),
-                                                        log=self.logs.append))
+            result = setup_logic.rename_wp_user("alice", "x'; DROP", docker=object(),
+                                                log=self.logs.append)
+        self.assertFalse(result.ok)
         wp.assert_not_called()
+        # An old name that is no onionname only finds no user by it.
+        with self.wp(stdout="Owner: admin\n"):
+            setup_logic.check_admin_rename("x'; DROP", "bob-2", docker=object(),
+                                           log=self.logs.append)
+        self.assertEqual(self.calls[0][1]["input"], "\nbob-2\ncheck")
 
-    def set(self, registrar, renamed=True):
+    def set(self, registrar, renamed=True, check=True, name="bob-2"):
         out = io.StringIO()
-        with mock.patch.object(setup_logic, "rename_wp_user", return_value=renamed) as rename:
-            rc = app_commands.onionname_set("bob-2", self.paths, object(), "linux",
+        R = setup_logic.AdminRename
+        self.registrar = registrar
+        with mock.patch.object(setup_logic, "check_admin_rename",
+                               return_value=R(check, "testfa" if check else "",
+                                              "" if check else "WordPress did not answer")
+                               ) as self.check, \
+             mock.patch.object(setup_logic, "rename_wp_user",
+                               return_value=R(renamed, "testfa" if renamed else "",
+                                              "" if renamed else "the database update failed")
+                               ) as rename:
+            rc = app_commands.onionname_set(name, self.paths, object(), "linux",
                                             self.logs.append, json_output=True, out=out,
                                             registrar=registrar, rename_admin=True)
         return rc, json.loads(out.getvalue()), rename
@@ -382,18 +449,39 @@ class TestRenameAdmin(Base):
         rc, answer, rename = self.set(Registrar("ok"))
         self.assertEqual(rc, 0)
         self.assertTrue(answer["admin_renamed"])
+        self.assertEqual(answer["admin_login_was"], "testfa")
+        self.check.assert_called_once_with("alice", "bob-2", docker=mock.ANY, log=mock.ANY)
         rename.assert_called_once_with("alice", "bob-2", docker=mock.ANY, log=mock.ANY)
         self.assertEqual(self.config()["name"], "bob-2")
+
+    def test_a_rename_that_cannot_be_done_registers_and_records_nothing(self):
+        registrar = Registrar("ok")
+        rc, answer, rename = self.set(registrar, check=False)
+        self.assertEqual(rc, 1)
+        self.assertFalse(answer["ok"])
+        self.assertIn("Nothing was changed", answer["error"])
+        self.assertIn("WordPress did not answer", answer["error"])
+        rename.assert_not_called()
+        self.assertEqual(registrar.calls, [], "a name registered before the rename was checked")
+        self.assertEqual(self.config()["name"], "alice")
 
     def test_a_taken_name_renames_nothing(self):
         rc, answer, rename = self.set(Registrar("collision"))
         self.assertEqual((rc, answer["error"]), (2, "taken"))
         rename.assert_not_called()
 
-    def test_a_failed_rename_is_said(self):
+    def test_an_invalid_name_is_answered_as_before_with_no_check(self):
+        rc, answer, rename = self.set(Registrar("ok"), name="x'; DROP")
+        self.assertEqual(rc, 2)
+        self.check.assert_not_called()
+        rename.assert_not_called()
+
+    def test_a_failed_rename_is_said_with_its_reason_and_the_real_login(self):
         rc, answer, _ = self.set(Registrar("ok"), renamed=False)
         self.assertEqual(rc, 1)
-        self.assertIn("still 'alice'", answer["error"])
+        self.assertIn("the WordPress admin 'testfa' was not renamed: the database update failed",
+                      answer["error"])
+        self.assertNotIn("still 'alice'", answer["error"])
         self.assertEqual(self.config()["name"], "bob-2", "the registered name is recorded")
 
 

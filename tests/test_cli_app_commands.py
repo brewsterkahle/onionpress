@@ -404,6 +404,10 @@ class StubRegistrar:
         self.calls.append((name, address))
         return self.result
 
+    def release(self, name, address):
+        self.calls.append(("release", name, address))
+        return self.result
+
 
 class TestOnionname(Sandbox):
 
@@ -417,6 +421,55 @@ class TestOnionname(Sandbox):
         self.assertEqual(json.loads(out.getvalue()),
                          {"name": "alice", "address": ADDR, "registered": True,
                           "declined": False, "url": f"http://{ADDR}/alice/"})
+
+    def release(self, name, result="ok", docker=None, **kw):
+        reg = StubRegistrar(RegistrarResult(status=result))
+        out = io.StringIO()
+        rc = app_commands.onionname_release(name, self.paths, docker or with_address(),
+                                            self.log, json_output=True, out=out,
+                                            registrar=reg, **kw)
+        return rc, json.loads(out.getvalue()), reg
+
+    def test_release_gives_a_spare_name_back_and_writes_no_config(self):
+        self.config(ONIONNAME="testfa", ONIONNAME_ADDRESS=ADDR, ONIONNAME_REGISTERED="yes")
+        before = config.read_config(self.paths.config_file)
+        rc, answer, reg = self.release("alice-4929")
+        self.assertEqual((rc, answer), (0, {"ok": True, "name": "alice-4929", "address": ADDR}))
+        self.assertEqual(reg.calls, [("release", "alice-4929", ADDR)])
+        self.assertEqual(config.read_config(self.paths.config_file), before)
+
+    def test_release_refuses_the_sites_own_name_and_a_bad_one(self):
+        self.config(ONIONNAME="testfa", ONIONNAME_REGISTERED="yes")
+        rc, answer, reg = self.release("testfa")
+        self.assertEqual(rc, 2)
+        self.assertIn("this site's onionname", answer["error"])
+        rc, answer, reg2 = self.release("x'; DROP")
+        self.assertEqual(rc, 2)
+        self.assertEqual(reg.calls + reg2.calls, [])
+
+    def test_release_says_why_not(self):
+        for status, words in (("not_found", "no such name"), ("forbidden", "another address"),
+                              ("unreachable", "did not answer"), ("error", "an error")):
+            with self.subTest(status):
+                rc, answer, _ = self.release("old-name", result=status)
+                self.assertEqual((rc, answer["ok"]), (1, False))
+                self.assertIn(words, answer["error"])
+
+    def test_release_needs_the_site_running_and_an_onionhome(self):
+        rc, answer, reg = self.release("old-name", docker=FakeDocker())
+        self.assertEqual(rc, 1)
+        self.assertEqual(reg.calls, [])
+        self.config(ONIONHOME_ADDRESS="")
+        rc, answer, reg = self.release("old-name")
+        self.assertEqual(rc, 1)
+        self.assertIn("No OnionHome", answer["error"])
+        self.assertEqual(reg.calls, [])
+
+    def test_release_is_sent_while_onionheaven_is_off(self):
+        """Opting out is a reason to take a name back, not to keep it."""
+        self.config(REGISTER_WITH_ONIONHEAVEN="no")
+        rc, _answer, reg = self.release("old-name")
+        self.assertEqual((rc, len(reg.calls)), (0, 1))
 
     def test_set_registers_and_records(self):
         reg = StubRegistrar(RegistrarResult(status="ok"))
