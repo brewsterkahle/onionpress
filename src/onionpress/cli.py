@@ -1895,7 +1895,8 @@ def _run_open(run):
 def _add_onionname(sub, name):
     p = sub.add_parser(
         name,
-        help="The site's onionname (its OnionHome name): show | set NAME [--json]")
+        help="The site's onionname (its OnionHome name): show | set NAME | "
+             "release NAME [--json]")
     onionname_sub = p.add_subparsers(dest="onionname_command")
     p_show = onionname_sub.add_parser("show", help="The recorded name, address and "
                                                    "whether it is registered")
@@ -1906,9 +1907,17 @@ def _add_onionname(sub, name):
                     "name is refused with suggestions (exit 2)")
     p_set.add_argument("name", metavar="NAME")
     p_set.add_argument("--rename-admin", action="store_true",
-                       help="Rename the WordPress admin whose login is the current "
-                            "onionname to NAME (after a collision)")
+                       help="Rename the WordPress admin to NAME too (after a collision): "
+                            "the user whose login is the current onionname, else the "
+                            "install's owner; checked first, so a rename that cannot be "
+                            "done changes nothing")
     p_set.add_argument("--json", action="store_true", help="As JSON")
+    p_release = onionname_sub.add_parser(
+        "release", help="Give a name this address holds at OnionHome back (one left "
+                        "behind by a change of name); the site's current onionname is "
+                        "refused (exit 0 released, 1 not, 2 a name that cannot be)")
+    p_release.add_argument("name", metavar="NAME")
+    p_release.add_argument("--json", action="store_true", help="As JSON")
 
 
 def _run_onionname(run):
@@ -1922,6 +1931,9 @@ def _run_onionname(run):
     # The registrar signs with the served key (key_manager.extract_keys:
     # plain `docker`), so the docker environment _hub_context sets up.
     _hub_context(args.data_dir, log)
+    if args.onionname_command == "release":
+        return app_commands.onionname_release(args.name, paths, docker, log,
+                                              json_output=args.json, out=sys.stdout)
     return app_commands.onionname_set(args.name, paths, docker, os_name, log,
                                       json_output=args.json, out=sys.stdout,
                                       rename_admin=args.rename_admin)
@@ -3043,7 +3055,8 @@ def launcher_help(os_name: str) -> str:
     lines += [
         "  import-key    Import an existing onion service key (base32, - for stdin,",
         "                or --file <hs_ed25519_secret_key>)",
-        "  onionname     The site's onionname: onionname show | set NAME [--json]",
+        "  onionname     The site's onionname: onionname show | set NAME |",
+        "                release NAME [--json]",
         "  config        Read and change settings: config get KEY | set KEY VALUE |",
         "                unset KEY | list [--json]  (a secret: set KEY - with the",
         "                value on stdin; run 'config list --help' for the keys)",
