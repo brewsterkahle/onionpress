@@ -16,7 +16,7 @@
 #
 # The digest must be the multi-arch INDEX digest — a per-platform manifest
 # digest resolves on amd64 and 404s on the arm64 builder.
-ARG WORDPRESS_IMAGE=wordpress:latest@sha256:074f9ef5429025dab76a4242f5b796f64ae76a49dd19b6708ad29e1893a8d383
+ARG WORDPRESS_IMAGE=wordpress:latest@sha256:4970ecc8fd82e1372e52efe925e438ab9dbe53059778a1607954802c07cf4b5b
 FROM ${WORDPRESS_IMAGE}
 
 # The WordPress branch this image is built and tested on. The build fails
