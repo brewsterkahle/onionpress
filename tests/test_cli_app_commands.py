@@ -553,6 +553,26 @@ class TestOnionname(Sandbox):
         self.assertFalse(json.loads(self.out.getvalue())["declined"])
         self.assertFalse(os.path.exists(self.paths.config_file))
 
+    def test_skip_says_in_words_what_it_did(self):
+        rc = app_commands.onionname_skip(self.paths, self.log, out=self.out)
+        self.assertEqual(rc, 0)
+        self.assertIn("No onionname is set", self.out.getvalue())
+        self.config(ONIONNAME="alice", ONIONNAME_ADDRESS="", ONIONNAME_REGISTERED="no")
+        out = io.StringIO()
+        rc = app_commands.onionname_skip(self.paths, self.log, out=out)
+        self.assertEqual(rc, 0)
+        self.assertIn("'alice' stays unregistered", out.getvalue())
+        self.assertIn("onionpress onionname set NAME", out.getvalue())
+
+    def test_skip_that_cannot_write_the_config_fails(self):
+        self.config(ONIONNAME="alice", ONIONNAME_ADDRESS="", ONIONNAME_REGISTERED="no")
+        with mock.patch.object(app_commands._config, "set_config_value",
+                               side_effect=OSError("read-only")):
+            rc = app_commands.onionname_skip(self.paths, self.log, json_output=True, out=self.out)
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.out.getvalue(), "")
+        self.assertEqual(config.read_value(self.paths.config_file, "ONIONNAME_REGISTERED"), "no")
+
     def test_a_new_name_ends_the_skip(self):
         self.config(ONIONNAME="alice", ONIONNAME_ADDRESS="", ONIONNAME_REGISTERED="declined")
         reg = StubRegistrar(RegistrarResult(status="ok"))
