@@ -941,7 +941,7 @@ def provision_existing_wordpress(
     return True
 
 
-def provision_interactive(data_dir: str | None = None, *, docker,
+def provision_interactive(data_dir: str, *, docker,
                           adopt_existing: bool = False, os_name: str = "linux",
                           registrar=None) -> bool:
     """Interactive terminal setup for headless / SSH installs.
@@ -995,7 +995,6 @@ def provision_interactive(data_dir: str | None = None, *, docker,
     log_fn = lambda msg: print(f"  {msg}")
     # The onionname registered with OnionHome first, as every setup does
     # (issue #527); a taken one is asked again here.
-    data_dir = data_dir or os.path.join(os.path.expanduser("~"), ".onionpress")
     onionname = setup_onionname(onionname, paths=_setup_paths(data_dir), docker=docker,
                                 os_name=os_name, log=log_fn, say=print, input_func=input,
                                 registrar=registrar)
