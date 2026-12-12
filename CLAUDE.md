@@ -464,7 +464,8 @@
 - **`onionpress daemon` runs every loop on both platforms; the menubar and
   the tray are views** (menu, dialogs, notifications, setup windows,
   starting the daemon). The menubar runs no loop naming docker, the hub
-  or Tor, no timer but the splash tips. `tests/test_mac_daemon.py`.
+  or Tor, no timer but the splash tips and the onionname dialog's
+  countdown. `tests/test_mac_daemon.py`.
 - **Every platform difference in the daemon is a branch on `self.os_name`**
   (`detect_os()`, overridable for tests), never a second module: sleep
   and wake (`mac_power.MacPowerHandler` / `power.LogindPowerHandler`, one
@@ -533,6 +534,15 @@
   rule, `onionnames_client.validate_name` (`setup_logic.validate_onionname`
   and config's ONIONNAME check are it). `TestOnionnameRetry` in
   `tests/test_mac_daemon_paths.py`, `tests/test_onionname_as_data.py`.
+- **A taken onionname is asked about once**: the dialog's one wording is
+  `ui_client.onionname_prompt` (the field prefilled with the current
+  name, never a suggestion; the login rename an unticked box); "Don't Register a Name" is `onionpress onionname skip`
+  (`ONIONNAME_REGISTERED=declined`), which the retry never touches again;
+  the dialog says its five minutes when it opens, counts the last four
+  down (`onionname_timeout_note`) and closes itself (`abortModal`), which
+  changes nothing. The retry takes its own
+  `.onionname-retry`. `TestOnionname` in `tests/test_ui_client.py` and
+  `tests/test_cli_app_commands.py`, `TestOnionnameRetry`.
 - launchd agent `org.onionpress.daemon` (`KeepAlive` on failure only,
   `AbandonProcessGroup`); `onionpress daemon start|stop|status|offline`.
   The launcher's `stop` runs `daemon offline` before stopping containers;

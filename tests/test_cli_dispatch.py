@@ -162,6 +162,8 @@ ROWS = [
         rc=0, returns=0),
     Row("onionname show", ["onionname", "show", "--json"], "app_commands.onionname_show",
         mock.call(ANY, json_output=True, out=ANY), rc=0, returns=0),
+    Row("onionname skip", ["onionname", "skip", "--json"], "app_commands.onionname_skip",
+        mock.call(ANY, ANY, json_output=True, out=ANY), rc=0, returns=0),
     Row("onionname set", ["onionname", "set", "new-name", "--rename-admin", "--json"],
         "app_commands.onionname_set",
         mock.call("new-name", ANY, ANY, "linux", ANY, json_output=True, out=ANY,
@@ -660,6 +662,7 @@ class TestCensus(unittest.TestCase):
         self.assertIn(("config", "set"), tree)
         self.assertIn(("hub-recovery-key", "restore"), tree)
         self.assertIn(("onionname", "set"), tree)
+        self.assertIn(("onionname", "skip"), tree)
         self.assertGreater(len(tree), 60)
 
     def test_confirm_flags_sit_on_the_commands_with_questions(self):

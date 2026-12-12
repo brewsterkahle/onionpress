@@ -412,6 +412,7 @@ class OnionPressApp(PortAttributes, rumps.App):
         self._asked_question = None
         self._asking_question = False
         self._collision_handled = None
+        self._choosing_onionname = False
         self._settings_error_shown = ""
         self._port_conflict_shown = False
         self._host_cloudflared_shown = False
@@ -505,6 +506,8 @@ class OnionPressApp(PortAttributes, rumps.App):
         self.browser_menu_item = rumps.MenuItem("Open in Tor Browser", callback=self.open_tor_browser)
         self.local_site_item = rumps.MenuItem("Open Local Site", callback=self.open_local_site)
         self.clearnet_status_item = rumps.MenuItem("", callback=None)
+        self.onionname_item = rumps.MenuItem(ui_client.ONIONNAME_MENU_TITLE,
+                                             callback=self.choose_onionname)
 
         self.menu = [
             rumps.MenuItem("Starting...", callback=None),
@@ -729,9 +732,10 @@ class OnionPressApp(PortAttributes, rumps.App):
         elif not question:
             self._asked_question = None
 
+        # Once per name: the suggestions differ from answer to answer.
         collision = state.get("onionname_collision")
-        if collision and collision != self._collision_handled:
-            self._collision_handled = collision
+        if collision and collision.get("name") != self._collision_handled:
+            self._collision_handled = collision.get("name")
             threading.Thread(target=self._resolve_onionname_collision,
                              args=(collision,), daemon=True).start()
 
@@ -806,31 +810,68 @@ class OnionPressApp(PortAttributes, rumps.App):
             self._asking_question = False
 
     def _resolve_onionname_collision(self, collision):
-        """The daemon's onionname retry hit a collision: ask for another
-        name and hand it to `onionpress onionname set NAME --rename-admin`
-        (issue #527): registered, recorded, the WordPress admin renamed,
-        the daemon's retry rearmed. A name taken again is asked again."""
-        name = collision.get("name") or ""
-        suggestions = collision.get("suggestions") or []
-        for _ in range(5):
-            new_name = self._prompt_onionname_collision(name, suggestions)
-            if not new_name:
-                self.log("onionname: collision left unresolved (no new name chosen)")
-                return
-            rc, answer, out, err = self.launcher.run_json(
-                "onionname", "set", new_name, "--rename-admin", "--json", timeout=180)
-            answer = answer or {}
-            if answer.get("error") == "taken":
-                name, suggestions = new_name, answer.get("suggestions") or []
-                continue
-            if rc != 0 or not answer.get("ok"):
-                failure = answer.get("error") or ui_client.launcher_failure(
-                    out, err, "see the OnionPress log")
-                self.log(f"onionname: {new_name!r} not taken on: {failure}")
-                self.show_native_alert("Onionname Not Changed", failure, style="warning")
-                return
-            self.log(f"onionname: '{collision.get('name')}' -> '{new_name}'")
+        """The daemon's onionname retry hit a collision: ask once. Another
+        name goes to `onionpress onionname set NAME` (issue #527; the
+        WordPress admin renamed only when the owner ticked the box); "Don't
+        Register a Name" is `onionpress onionname skip`, after which no
+        start asks again. A dialog nobody answered changes nothing."""
+        self._choose_onionname(collision.get("name") or "",
+                               collision.get("suggestions") or [], "collision")
+
+    def choose_onionname(self, _=None):
+        """The menu's Choose an Onionname…: the same dialog, Cancel for
+        its other button."""
+        if self._choosing_onionname:
             return
+        threading.Thread(
+            target=self._choose_onionname,
+            args=(self.read_config_value("ONIONNAME", "").strip(), [], "menu"),
+            daemon=True).start()
+
+    def _choose_onionname(self, name, suggestions, context):
+        if self._choosing_onionname:
+            return
+        self._choosing_onionname = True
+        try:
+            old_name = name
+            for _ in range(5):
+                answer, new_name, rename = self._prompt_onionname(
+                    ui_client.onionname_prompt(name, suggestions, context=context),
+                    context, name)
+                if answer == "timeout":
+                    self.log("onionname: nobody answered; nothing changed")
+                    return
+                if answer != "use":
+                    if context == "collision":
+                        self.launcher.run_json("onionname", "skip", "--json", timeout=60)
+                        self.log(f"onionname: '{old_name}' left unregistered; not asked again")
+                    return
+                if not ui_client.onionname_answer_usable(new_name, name, context):
+                    continue        # empty, or the taken name unchanged: ask again
+                args = ["onionname", "set", new_name] + (["--rename-admin"] if rename else [])
+                rc, result, out, err = self.launcher.run_json(*args, "--json", timeout=180)
+                result = result or {}
+                if result.get("error") == "taken":
+                    # The name just typed was taken too: say so, with its
+                    # suggestions. Skipping still means the recorded name.
+                    suggestions = result.get("suggestions") or []
+                    if context != "collision":
+                        name, context = new_name, "menu-taken"
+                    self.show_native_alert(
+                        f"'{new_name}' Is Taken Too", "Pick another name.", style="warning")
+                    continue
+                if rc != 0 or not result.get("ok"):
+                    failure = result.get("error") or ui_client.launcher_failure(
+                        out, err, "see the OnionPress log")
+                    self.log(f"onionname: {new_name!r} not taken on: {failure}")
+                    self.show_native_alert("Onionname Not Changed", failure, style="warning")
+                    return
+                self.log(f"onionname: '{old_name}' -> '{new_name}'")
+                notice = ui_client.onionname_set_notice(result, old_name)
+                self.show_native_alert(notice.title, notice.body)
+                return
+        finally:
+            self._choosing_onionname = False
 
     def _wait_for_state(self, predicate, timeout):
         """Wait up to *timeout* s for the daemon's state to satisfy
@@ -1539,41 +1580,94 @@ class OnionPressApp(PortAttributes, rumps.App):
         (`onionpress backup --check` finds the administrator itself)."""
         return self.read_config_value("ONIONNAME", "").strip()
 
-    def _prompt_onionname_collision(self, current_name, suggestions):
-        """Modal alert — returns chosen new name or None if canceled.
+    def _prompt_onionname(self, prompt, context="collision", name=""):
+        """The pick-an-onionname dialog (ui_client.onionname_prompt's
+        wording): ("use", name, rename_admin), ("other", "", False) or,
+        unanswered for five minutes, ("timeout", "", False). It says its
+        time limit from the start, counts the last four minutes down
+        (ui_client.onionname_timeout_note) and closes itself at zero.
 
         MUST be called from a background thread; the AppKit modal runs on
         the main thread and we block here until the user dismisses it.
         """
-        result = {"name": None}
+        result = {"answer": "other", "name": "", "rename": False}
         done = threading.Event()
+        limit = ui_client.QUESTION_TIMEOUT_SEC
 
         def _show():
+            timer = None
             try:
                 alert = AppKit.NSAlert.alloc().init()
-                alert.setMessageText_(
-                    f"The onionname '{current_name}' is already taken"
-                )
-                info = "Pick a different onionname."
-                if suggestions:
-                    info += "\n\nSuggestions: " + ", ".join(suggestions)
-                alert.setInformativeText_(info)
+                alert.setMessageText_(prompt.title)
+                alert.setInformativeText_(prompt.body)
                 alert.setAlertStyle_(AppKit.NSAlertStyleInformational)
 
+                # Bottom up: the time limit, the rename box, the field.
+                # The field starts as the current name, to edit: never a
+                # suggestion.
+                width, note_height = 360, 48
+                rename_height = 28 if prompt.rename_label else 0
+                box = AppKit.NSView.alloc().initWithFrame_(
+                    AppKit.NSMakeRect(0, 0, width, note_height + rename_height + 30))
+                note = AppKit.NSTextField.wrappingLabelWithString_(
+                    ui_client.onionname_timeout_note(context, name))
+                note.setFrame_(AppKit.NSMakeRect(0, 0, width, note_height))
+                note.setFont_(AppKit.NSFont.systemFontOfSize_(
+                    AppKit.NSFont.smallSystemFontSize()))
+                note.setTextColor_(AppKit.NSColor.secondaryLabelColor())
+                box.addSubview_(note)
+                rename = None
+                if prompt.rename_label:
+                    rename = AppKit.NSButton.alloc().initWithFrame_(
+                        AppKit.NSMakeRect(0, note_height + 4, width, 20))
+                    rename.setButtonType_(AppKit.NSButtonTypeSwitch)
+                    rename.setTitle_(prompt.rename_label)
+                    rename.setState_(AppKit.NSControlStateValueOff)
+                    box.addSubview_(rename)
                 field = AppKit.NSTextField.alloc().initWithFrame_(
-                    AppKit.NSMakeRect(0, 0, 320, 24)
-                )
-                field.setStringValue_(suggestions[0] if suggestions else "")
+                    AppKit.NSMakeRect(0, note_height + rename_height + 6, width, 24))
                 field.setPlaceholderString_("your-onionname")
-                alert.setAccessoryView_(field)
+                field.setStringValue_(prompt.prefill)
+                box.addSubview_(field)
+                alert.setAccessoryView_(box)
+                alert.window().setInitialFirstResponder_(field)
 
-                alert.addButtonWithTitle_("Use this name")
-                alert.addButtonWithTitle_("Skip for now")
+                alert.addButtonWithTitle_(prompt.use)
+                alert.addButtonWithTitle_(prompt.other)
 
+                opened = time.monotonic()
+
+                def _tick(_timer):
+                    try:
+                        elapsed = time.monotonic() - opened
+                        if elapsed >= limit:
+                            # From a timer a modal ends by abortModal.
+                            AppKit.NSApp.abortModal()
+                        elif elapsed >= ui_client.ONIONNAME_COUNTDOWN_AFTER_SEC:
+                            note.setStringValue_(ui_client.onionname_timeout_note(
+                                context, name, limit - elapsed))
+                            note.setTextColor_(AppKit.NSColor.labelColor())
+                    except Exception as e:      # never through PyObjC
+                        self.log(f"onionname: dialog timer: {e}")
+
+                # Common modes: the timer runs while the alert is modal.
+                timer = AppKit.NSTimer.timerWithTimeInterval_repeats_block_(1.0, True, _tick)
+                AppKit.NSRunLoop.currentRunLoop().addTimer_forMode_(
+                    timer, AppKit.NSRunLoopCommonModes)
+
+                AppKit.NSApp.activateIgnoringOtherApps_(True)
                 response = alert.runModal()
                 if response == AppKit.NSAlertFirstButtonReturn:
+                    result["answer"] = "use"
                     result["name"] = field.stringValue().strip()
+                    result["rename"] = bool(
+                        rename is not None
+                        and rename.state() == AppKit.NSControlStateValueOn)
+                elif response == AppKit.NSModalResponseAbort:
+                    result["answer"] = "timeout"
             finally:
+                if timer is not None:
+                    timer.invalidate()
                 done.set()
 
         try:
@@ -1582,12 +1676,15 @@ class OnionPressApp(PortAttributes, rumps.App):
         except ImportError:
             AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(_show)
 
-        # 5-minute timeout — user may be AFK mid-install. After that we give
-        # up and continue unregistered; they can fix it from Settings later.
-        if not done.wait(timeout=300):
-            self.log("onionname: collision dialog timed out")
-            return None
-        return result["name"] or None
+        # The dialog closes itself at the limit; the margin is for a main
+        # thread that was busy when it was asked to show it.
+        if not done.wait(timeout=limit + 60):
+            self.log("onionname: dialog never answered")
+            return "timeout", "", False
+        if result["answer"] == "timeout":
+            self.log("onionname: dialog closed after "
+                     f"{limit // 60} minutes without an answer")
+        return result["answer"], result["name"], result["rename"]
 
 
     def _run_setup_command(self, sw):
@@ -1596,7 +1693,7 @@ class OnionPressApp(PortAttributes, rumps.App):
         install on both platforms): the onionname registered with OnionHome
         first, the password in the environment. A name OnionHome has for
         another site is asked again (the collision dialog) and the setup
-        run again; "Skip for now" installs under it unregistered
+        run again; "Decide Later" installs under it unregistered
         (--register-later: the daemon asks again once the site runs).
         Never raises: a failure is the setup window's log line."""
         name = sw.admin_user
@@ -1611,7 +1708,8 @@ class OnionPressApp(PortAttributes, rumps.App):
             answer = answer or {}
             if answer.get("error") == "taken":
                 self.log(f"onionname: '{name}' taken; asking for another")
-                new_name = self._prompt_onionname_collision(name, answer.get("suggestions") or [])
+                _, new_name, _ = self._prompt_onionname(ui_client.onionname_prompt(
+                    name, answer.get("suggestions") or [], context="setup"), "setup", name)
                 if new_name:
                     name = new_name
                 else:
@@ -2479,6 +2577,15 @@ class OnionPressApp(PortAttributes, rumps.App):
             else:
                 if "Clearnet: Active (via Cloudflare)" in self.menu:
                     del self.menu["Clearnet: Active (via Cloudflare)"]
+
+            # Offered while a recorded onionname is not registered
+            # (deferred, taken or left unregistered) and the site runs.
+            offer_name = (not self._quitting and view.category == "available"
+                          and ui_client.onionname_choice_due(self.state))
+            if offer_name and ui_client.ONIONNAME_MENU_TITLE not in self.menu:
+                self.menu.insert_after("Settings...", self.onionname_item)
+            elif not offer_name and ui_client.ONIONNAME_MENU_TITLE in self.menu:
+                del self.menu[ui_client.ONIONNAME_MENU_TITLE]
 
             if self._quitting:
                 return  # Don't update icon/menu during shutdown

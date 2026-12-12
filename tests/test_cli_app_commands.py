@@ -455,7 +455,7 @@ class TestOnionname(Sandbox):
         app_commands.onionname_show(self.paths, json_output=True, out=out)
         self.assertEqual(json.loads(out.getvalue()),
                          {"name": "alice", "address": ADDR, "registered": True,
-                          "url": f"http://{ADDR}/alice/"})
+                          "declined": False, "url": f"http://{ADDR}/alice/"})
 
     def release(self, name, result="ok", docker=None, **kw):
         reg = StubRegistrar(RegistrarResult(status=result))
@@ -557,6 +557,68 @@ class TestOnionname(Sandbox):
         self.assertEqual(config.read_value(self.paths.config_file, "ONIONNAME"), "davey")
         self.assertEqual(config.read_value(self.paths.config_file, "ONIONNAME_REGISTERED"), "no")
         self.assertFalse(os.path.exists(os.path.join(self.dir, app_commands.ONIONNAME_RETRY_MARKER)))
+
+    def test_skip_leaves_the_name_unregistered_for_good(self):
+        """`onionname skip`: the answer "don't register a name" to a taken
+        one. The name stays (the WordPress login); the daemon's retry
+        leaves a declined name alone, so no start asks again."""
+        self.config(ONIONNAME="alice", ONIONNAME_ADDRESS="", ONIONNAME_REGISTERED="no")
+        rc = app_commands.onionname_skip(self.paths, self.log, json_output=True, out=self.out)
+        self.assertEqual(rc, 0)
+        answer = json.loads(self.out.getvalue())
+        self.assertEqual((answer["ok"], answer["name"], answer["registered"], answer["declined"]),
+                         (True, "alice", False, True))
+        self.assertEqual(config.read_value(self.paths.config_file, "ONIONNAME"), "alice")
+        self.assertEqual(config.read_value(self.paths.config_file, "ONIONNAME_REGISTERED"),
+                         app_commands.ONIONNAME_DECLINED)
+        out = io.StringIO()
+        app_commands.onionname_show(self.paths, out=out)
+        self.assertIn("left unregistered", out.getvalue())
+
+    def test_skip_never_unregisters_a_registered_name(self):
+        self.config(ONIONNAME="alice", ONIONNAME_ADDRESS=ADDR, ONIONNAME_REGISTERED="yes")
+        rc = app_commands.onionname_skip(self.paths, self.log, out=self.out)
+        self.assertEqual(rc, 0)
+        self.assertIn("nothing to skip", self.out.getvalue())
+        self.assertEqual(config.read_value(self.paths.config_file, "ONIONNAME_REGISTERED"), "yes")
+
+    def test_skip_with_no_name_writes_nothing(self):
+        rc = app_commands.onionname_skip(self.paths, self.log, json_output=True, out=self.out)
+        self.assertEqual(rc, 0)
+        self.assertFalse(json.loads(self.out.getvalue())["declined"])
+        self.assertFalse(os.path.exists(self.paths.config_file))
+
+    def test_skip_says_in_words_what_it_did(self):
+        rc = app_commands.onionname_skip(self.paths, self.log, out=self.out)
+        self.assertEqual(rc, 0)
+        self.assertIn("No onionname is set", self.out.getvalue())
+        self.config(ONIONNAME="alice", ONIONNAME_ADDRESS="", ONIONNAME_REGISTERED="no")
+        out = io.StringIO()
+        rc = app_commands.onionname_skip(self.paths, self.log, out=out)
+        self.assertEqual(rc, 0)
+        self.assertIn("'alice' stays unregistered", out.getvalue())
+        self.assertIn("onionpress onionname set NAME", out.getvalue())
+
+    def test_skip_that_cannot_write_the_config_fails(self):
+        self.config(ONIONNAME="alice", ONIONNAME_ADDRESS="", ONIONNAME_REGISTERED="no")
+        with mock.patch.object(app_commands._config, "set_config_value",
+                               side_effect=OSError("read-only")):
+            rc = app_commands.onionname_skip(self.paths, self.log, json_output=True, out=self.out)
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.out.getvalue(), "")
+        self.assertEqual(config.read_value(self.paths.config_file, "ONIONNAME_REGISTERED"), "no")
+
+    def test_a_new_name_ends_the_skip(self):
+        self.config(ONIONNAME="alice", ONIONNAME_ADDRESS="", ONIONNAME_REGISTERED="declined")
+        reg = StubRegistrar(RegistrarResult(status="ok"))
+        rc = app_commands.onionname_set("bobby", self.paths, with_address(), "macos", self.log,
+                                        out=self.out, registrar=reg)
+        self.assertEqual(rc, 0, self.out.getvalue())
+        self.assertEqual(config.read_value(self.paths.config_file, "ONIONNAME_REGISTERED"), "yes")
+
+    def test_declined_is_a_value_the_config_takes(self):
+        self.assertFalse(config.check_config_value("ONIONNAME_REGISTERED",
+                                                   app_commands.ONIONNAME_DECLINED))
 
     def test_the_markers_are_the_daemons(self):
         self.assertEqual(app_commands.ONIONNAME_RETRY_MARKER, daemon.ONIONNAME_RETRY_MARKER)
