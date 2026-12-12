@@ -50,6 +50,7 @@ try:
 except ImportError:
     setup_window = None
 from onionpress.platform import resolve_paths
+from onionpress.log_merge import MergedTail
 from onionpress import config as op_config
 from onionpress.ports import PortAttributes, port_environ
 from onionpress.ui_helpers import (
@@ -315,8 +316,9 @@ class OnionPressApp(PortAttributes, rumps.App):
         self.colima_home = os.path.join(self.app_support, "colima")
         self.info_plist = os.path.join(self.contents_dir, "Info.plist")
         self.logs_dir = os.path.join(self.app_support, "logs")
-        # This process's own log (menubar-YYYY-MM-DD-NNN.log). onionpress.log
-        # is the daemon's, which runs the loops; View Logs opens both.
+        # This process's own log (menubar-YYYY-MM-DD-NNN.log). The loops'
+        # log is the daemon's and a start's the launcher's; View Logs
+        # shows them all as one (onionpress.log_merge).
         self._menubar_log = RotatingLog(
             self.logs_dir, "menubar",
             scrub_fn=redact.make_scrub_fn(self.app_support, scrub_ips=False))
@@ -1009,7 +1011,7 @@ class OnionPressApp(PortAttributes, rumps.App):
     def openLogFile_(self, sender):
         """Action handler for View Log button — open in built-in log viewer"""
         try:
-            _LogViewerWindow.show_for_file(self.log_file, "OnionPress Log")
+            self.view_logs(None)
         except Exception as e:
             self.log(f"Error opening log file: {e}")
 
@@ -2618,23 +2620,14 @@ class OnionPressApp(PortAttributes, rumps.App):
 
     @rumps.clicked("View Logs")
     def view_logs(self, _):
-        """Open logs in built-in log viewer"""
-        # The daemon's log (the loops), this process's, and the launcher's
-        # flat file (every ERROR from start_containers lives there).
-        daemon_log = current_log_path(self.logs_dir, "onionpress")
-        launcher_log = os.path.join(self.app_support, "onionpress.log")
-        opened = False
-        if daemon_log and os.path.exists(daemon_log):
-            _LogViewerWindow.show_for_file(daemon_log, "OnionPress Log")
-            opened = True
-        if os.path.exists(launcher_log):
-            _LogViewerWindow.show_for_file(launcher_log, "Launcher Log (onionpress start)")
-            opened = True
-        if os.path.exists(self.log_file):
-            _LogViewerWindow.show_for_file(self.log_file, "Menu Bar Log")
-            opened = True
-        if not opened:
-            rumps.alert("No logs available yet")
+        """Open the logs in the built-in log viewer: one window holding
+        every OnionPress log (log_merge: the daemon's loops, the
+        launcher's onionpress.log with every start's ERROR, this
+        process's, the app entry script's), each line tagged with its
+        source, in time order. A reason used to be in another window than
+        the line that pointed at it."""
+        _LogViewerWindow.show_merged(
+            MergedTail(self.app_support, "macos"), "OnionPress Logs")
 
     @rumps.clicked("Quit")
     def quit_app(self, _):

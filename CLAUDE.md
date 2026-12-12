@@ -30,6 +30,18 @@
   `tests/test_first_run_key_seed.py` (a census).
 - Logs in `~/.onionpress/` (`logs/`, `onionpress.log`, `launcher.log`);
   user-visible content in `~/OnionPress/` (backups, Creations).
+- **A person reads the logs as one**: `log_merge.MergedTail` (the
+  daemon's, the launcher's `onionpress.log`, the menubar's or tray's, the
+  Mac entry script's; each line tagged with its source, in time order,
+  nothing written) is what `onionpress logs --all`, the menubar's View
+  Logs and the tray's log viewer show. A new process's log gets a row in
+  `log_merge.sources`; each process still writes only its own file.
+  `tests/test_log_merge.py`.
+- **One Colima start at a time**: `start_vm` holds `.vm-start.lock`
+  (`take_vm_start_lock`; a later caller waits for a live holder, a dead
+  one's lock is taken over), since launcher.sh's `start-vm` may still be
+  starting the VM when the menubar runs `start`. `TestStartVm` in
+  `tests/test_launcher_dispatch_mac.py`.
 
 ## Repo Layout
 - `src/menubar.py` — py2app entry point, the only flat module.

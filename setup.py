@@ -90,7 +90,7 @@ OPTIONS = {
                  'onionpress.image_overrides',
                  'onionpress.ports', 'onionpress.secrets_file',
                  'onionpress.ui_helpers', 'onionpress.settings_ui', 'onionpress.ui_client',
-                 'onionpress.browser', 'onionpress.log_rotation',
+                 'onionpress.browser', 'onionpress.log_rotation', 'onionpress.log_merge',
                  'onionpress.analytics_sharing', 'onionpress.power',
                  'onionpress.onion_proxy', 'onionpress.onion_auth',
                  'onionpress.onion_keys',

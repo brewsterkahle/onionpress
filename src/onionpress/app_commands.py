@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 from . import __version__
 from . import config as _config
@@ -267,9 +268,33 @@ def _web_log_from_container(docker, lines, follow, out):
     return 0
 
 
+def _merged_log(paths, os_name, lines, follow, out, interval=1.0):
+    """Every OnionPress log of this install as one (log_merge): the
+    daemon's, the launcher's, the menubar's or tray's, the app entry
+    script's, each line tagged with its source, in time order."""
+    from .log_merge import MergedTail
+    tail = MergedTail(paths.data_dir, os_name)
+    text = tail.initial(lines)
+    if not text and not follow:
+        print(f"No logs yet ({paths.data_dir}).", file=sys.stderr)
+        return 1
+    out.write(text)
+    if not follow:
+        return 0
+    try:
+        while True:
+            out.flush()
+            time.sleep(interval)
+            out.write(tail.poll())
+    except KeyboardInterrupt:
+        return 0
+
+
 def logs_command(paths, docker, os_name, kind, *, lines=200, follow=False, out=None):
-    """`onionpress logs --app|--launcher|--web [-n N] [-f]`."""
+    """`onionpress logs --all|--app|--launcher|--web [-n N] [-f]`."""
     out = out or sys.stdout
+    if kind == "all":
+        return _merged_log(paths, os_name, lines, follow, out)
     path = log_file_for(paths, kind, os_name)
     if path is None:
         return _web_log_from_container(docker, lines, follow, out)
