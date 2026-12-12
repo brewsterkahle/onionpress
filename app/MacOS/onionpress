@@ -1172,7 +1172,57 @@ onion_address_line() {
 # runs `start`, or shows a first run's welcome screen. Creates the VM on
 # a first run (install_docker), starts a stopped one with the config's
 # size, restarts a running one whose size the config changed.
+#
+# One at a time: launcher.sh's `start-vm` and the menubar's `start` are two
+# processes, and the menubar runs `start` once it has waited 3 minutes for
+# the runtime, whether or not `start-vm` is still inside `colima start` (a
+# slow boot, a first run's image download). The second `colima start` on
+# the instance then failed at once and `start` exited 1 within seconds,
+# before the Docker wait and the VM recovery of start_containers. The
+# lock is a file holding the PID, made with noclobber; a later caller
+# waits for as long as the holder lives (Colima has its own time limits)
+# and then finds the VM as the holder left it. A holder that died (every
+# `exit` in here) leaves a lock whose PID is gone or is no launcher any
+# more: that one is taken over.
+VM_START_LOCK="$DATA_DIR/.vm-start.lock"
+
+vm_start_lock_holder() {
+    local holder
+    holder=$(tr -d '[:space:]' < "$VM_START_LOCK" 2>/dev/null)
+    [[ "$holder" =~ ^[0123456789]{1,10}$ ]] || return 1
+    [ "$holder" != "$$" ] || return 1
+    kill -0 "$holder" 2>/dev/null || return 1
+    # A recycled PID is some other program.
+    case "$(ps -p "$holder" -o command= 2>/dev/null)" in
+        *onionpress*) echo "$holder" ;;
+        *) return 1 ;;
+    esac
+}
+
+take_vm_start_lock() {
+    local holder waited=0
+    while ! ( set -C; echo $$ > "$VM_START_LOCK" ) 2>/dev/null; do
+        if holder=$(vm_start_lock_holder); then
+            [ "$waited" -ne 0 ] || log "Another OnionPress start (PID $holder) is bringing the VM up: waiting for it"
+            sleep 2
+            waited=$((waited + 2))
+        else
+            # Not a live holder. A lock just made may not have its PID
+            # yet: look once more before taking it for a dead one's.
+            sleep 1
+            vm_start_lock_holder >/dev/null || rm -f "$VM_START_LOCK"
+        fi
+    done
+    [ "$waited" -eq 0 ] || log "The other start is done with the VM after ${waited}s"
+}
+
+release_vm_start_lock() {
+    [ "$(tr -d '[:space:]' < "$VM_START_LOCK" 2>/dev/null)" != "$$" ] || rm -f "$VM_START_LOCK"
+}
+
 start_vm() {
+    take_vm_start_lock
+
     if ! RUNTIME=$(detect_container_runtime); then
         install_docker || exit $?
         # Re-detect after install
@@ -1183,6 +1233,8 @@ start_vm() {
 
     # Point DOCKER_HOST at our own VM's socket (never a foreign Colima)
     ensure_docker_socket || true
+
+    release_vm_start_lock
 }
 
 main() {

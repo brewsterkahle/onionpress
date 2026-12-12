@@ -154,6 +154,64 @@ class TestStartVm(_Case):
         self.assertEqual(r.returncode, 7)
         self.assertEqual(self.l.fn_calls(), ["detect_container_runtime", "install_docker"])
 
+    # One Colima start at a time: launcher.sh's `start-vm` may still be
+    # inside `colima start` when the menubar runs `start`.
+
+    def _lock(self):
+        return os.path.join(self.l.data_dir, ".vm-start.lock")
+
+    def _hold_lock(self, pid):
+        os.makedirs(self.l.data_dir, mode=0o700, exist_ok=True)
+        with open(self._lock(), "w", encoding="utf-8") as f:
+            f.write(f"{pid}\n")
+
+    def test_a_second_start_waits_for_the_one_bringing_the_vm_up(self):
+        # A live launcher's PID: any process with "onionpress" in its argv.
+        holder = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(4)", "onionpress start-vm"])
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self._hold_lock(holder.pid)
+        began = time.monotonic()
+        r = self.l.run("start-vm")
+        took = time.monotonic() - began
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIsNotNone(holder.poll(), "start-vm ran Colima beside a live VM start")
+        self.assertGreater(took, 2)
+        self.assertIn(f"Another OnionPress start (PID {holder.pid}) is bringing the VM up", r.stdout)
+        self.assertEqual(self.l.fn_calls(), ["detect_container_runtime", "ensure_docker_socket"])
+        self.assertFalse(os.path.exists(self._lock()))
+
+    def test_a_dead_starts_lock_is_taken_over(self):
+        self._hold_lock(_dead_pid())
+        r = self.l.run("start-vm")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("waiting for it", r.stdout)
+        self.assertEqual(self.l.fn_calls(), ["detect_container_runtime", "ensure_docker_socket"])
+        self.assertFalse(os.path.exists(self._lock()))
+
+    def test_a_recycled_pid_holds_no_lock(self):
+        other = subprocess.Popen(["/bin/sleep", "30"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self._hold_lock(other.pid)
+        r = self.l.run("start-vm", timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("waiting for it", r.stdout)
+
+    def test_a_lock_that_is_not_a_pid_is_taken_over(self):
+        self._hold_lock("a[$(touch pwned)]")
+        r = self.l.run("start-vm")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(self._lock()))
+
+    def test_the_lock_is_released_for_the_start_that_follows(self):
+        self.assertEqual(self.l.run("start-vm").returncode, 0)
+        self.assertFalse(os.path.exists(self._lock()))
+        r = self.l.run("start")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("waiting for it", r.stdout)
+
 
 class TestStop(_Case):
     STUBS = ("setup_db_passwords",)
