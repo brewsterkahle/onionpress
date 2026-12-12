@@ -9,6 +9,55 @@ has none.
 Each section's heading is `## X.Y.Z — YYYY-MM-DD`. Full lists of changes are
 on each [GitHub release](https://github.com/brewsterkahle/onionpress/releases).
 
+## 2.8.1 — 2026-12-12
+
+Two fixes: a Mac whose VM was made with a 100 GB disk starts again, and
+the onionname is now fixed once the site is set up, because changing it
+afterwards left the site at a path that answered 404. The images are
+2.8.0's.
+
+### What to do
+- Nothing is required. Update as usual (`onionpress update`, or Check
+  for Updates in the menu).
+- Mac, if OnionPress stopped starting and the log says "diffDisk:
+  Shrinking is currently unavailable": install this release and start
+  again. The VM, the site and its address are untouched.
+
+### Highlights
+- **Mac: an older, larger VM starts again** (#598). A VM made before the
+  20 GB disk cap has a 100 GB disk. When a start went through one of the
+  launcher's recovery paths it asked for 20 GB, the VM refused to
+  shrink, and OnionPress never started again: the icon stayed gray. On
+  Apple Silicon an existing VM is now started at the size its disk has,
+  which also repairs an install already stuck this way. Intel Macs are
+  as they were in 2.8.0.
+- **The onionname is fixed once the site is set up** (#600). The name is
+  three things at once: the name OnionHome registers, your site's path
+  (`/name/`) and your WordPress login. Changing it after setup moved the
+  first and sometimes the third, never the path, so the address
+  redirected to a page that was not there. Now:
+  - `onionpress onionname set NAME` registers only the name the site
+    has. It is how a name that could not be registered at setup is tried
+    again, and it never replaces a working registration because OnionHome
+    did not answer.
+  - A site whose name is taken by someone else can move whole:
+    `onionpress onionname set NAME --rename-site` (the dialog's "Rename
+    the Site") registers the new name first, then moves the login and
+    the path together and rewrites the site's own links in its posts. If
+    the name is taken or OnionHome does not answer, nothing changes. A
+    site whose name is registered cannot be renamed.
+  - The collision dialog says what the name is and that the site works
+    without a registered one; "Keep the Site as It Is" is remembered.
+  - The setup forms say the name cannot be changed later.
+  - `--rename-admin` and the dialog's tick box from 2.8.0, which renamed
+    only the login, are gone.
+
+### Also in this release
+- Running the unit tests on a Mac with OnionPress installed no longer
+  writes a test's onionname into the real `~/.onionpress/config` (#599).
+  That was the cause of a "name is already taken" dialog on developers'
+  own installs.
+
 ## 2.8.0 — 2026-12-12
 
 A folder of plain files can now be published at the root of the address,
