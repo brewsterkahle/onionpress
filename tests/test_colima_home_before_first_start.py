@@ -405,6 +405,17 @@ portForwards:
         start = next(c for c in calls if c.startswith("colima start"))
         self.assertIn("--disk 100 ", start)
 
+    def test_an_intel_vm_is_not_started_at_its_diffdisks_length(self):
+        # QEMU's diffdisk is qcow2: the file is as long as what the VM has
+        # written, not as the disk. Its length as --disk would be a shrink.
+        used = self.EXISTING_DISK.replace("100*1024**3", "3*1024**3")
+        _, calls, logged, _, _ = self._run("VM_ARCH=x86_64\n" + used + self.WAIT,
+                                           lima_yaml=self.FOREIGN_YAML)
+        start = next(c for c in calls if c.startswith("colima start"))
+        self.assertIn("--vm-type qemu", start)
+        self.assertIn("--disk 20 ", start)
+        self.assertNotIn("The VM exists with", logged)
+
     def test_gives_up_when_the_forward_stays_foreign(self):
         rc, calls, logged, _, _ = self._run(self.WAIT, lima_yaml=self.FOREIGN_YAML,
                                             colima_start="noop")
