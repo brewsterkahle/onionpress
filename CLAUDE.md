@@ -676,8 +676,8 @@
   (`setup_logic.setup_onionname` over `app_commands.register_onionname`,
   `onionname set`'s); a taken one installs nothing and answers
   `{"error": "taken", "suggestions"}`, `--register-later` records it
-  unregistered; a later collision is `onionname set NAME --rename-admin`
-  (`rename_wp_user`: $wpdb, logins on stdin, `site_admins`). Neither UI
+  unregistered; a later collision is the site's rename, `onionname set
+  NAME --rename-site`, or none (below). Neither UI
   imports the install, the registrar, `onion_hostname`, `auto_login` or
   `wp_files`; `--language` is one of `SETUP_LANGUAGES` (both UIs' lists
   test-held). `tests/test_setup_through_the_cli.py`.
@@ -687,15 +687,24 @@
   live in `src/onionpress/app_commands.py`, shared by both platforms, never
   constructing `OnionPressCLI`. The browser never gets the login token.
   `tests/test_cli_app_commands.py`.
-- **`onionname set --rename-admin` renames the admin WordPress has, and
-  checks before it registers**: `setup_logic.rename_wp_user` takes the
-  user whose login is the old onionname, else the install's owner (user
-  1; the config's ONIONNAME is not always its login), and
-  `check_admin_rename` runs before anything is registered or recorded (a
-  rename that cannot be done changes nothing). `onionname release NAME`
-  gives a spare name back and refuses the site's own.
-  `TestRenameAdmin` in `tests/test_setup_through_the_cli.py`,
-  `TestOnionname` in `tests/test_cli_app_commands.py`.
+- **The onionname is fixed once the site is set up** (`.setup_complete`):
+  it is OnionHome's name for the address, the site's path (`/<name>/`)
+  and the owner's WordPress login, and the three never differ.
+  `onionname set NAME` then registers only the site's name (the owner's
+  login as WordPress has it, `setup_logic.site_owner_login`; the config's
+  when WordPress does not answer) and refuses another (exit 2, `fixed`).
+  The one way to another name is `--rename-site`, only for a name that is
+  not registered: checked (`check_site_rename`), NAME registered (it must
+  register), then login and path renamed together (`rename_site`: names
+  on stdin, everything refused before the first write) and the name
+  recorded; a rename that fails gives NAME back. A recorded registration
+  is never downgraded because OnionHome did not answer ("kept"). The
+  dialog (`ui_client.onionname_prompt`) offers the rename or "Keep the
+  Site as It Is" (`onionname skip`), never a login-only or name-only
+  change. `onionname release NAME` gives a spare name back and refuses
+  the site's own. `TestRenameSite` / `TestTheNameIsFixedOnceSetUp` in
+  `tests/test_setup_through_the_cli.py`, `TestOnionname` in
+  `tests/test_cli_app_commands.py` and `tests/test_ui_client.py`.
 - **One open-logged-in implementation: `launcher_ops.open_onion`**
   (`open onion --json`, both UIs, #527): Tor Browser or an extension
   browser gets `login_target`'s file:// page, Brave the bare URL; a

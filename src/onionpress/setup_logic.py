@@ -281,56 +281,106 @@ def set_wp_user_password(login, password, *, docker, timeout=60):
                    input=f"{login}\n{password}", timeout=timeout)
 
 
-# Rename a WordPress login (the admin's, when its onionname had to change
-# after a collision): wp_update_user() never changes user_login, so the
-# row is updated through $wpdb, the logins on stdin (never in the code or
-# an argv), the user cache cleared and, on a multisite, the super admins'
-# list (site_admins holds logins) moved along with it.
+# The onionname is three things at once: the name OnionHome points at the
+# address, the path of the owner's site (/<name>/) and the owner's
+# WordPress login. Once WordPress is installed it is fixed
+# (app_commands.onionname_set); the one way to another name is this
+# rename of all three, for a site whose name never registered.
+#
+# In WordPress that is: the owner's login (wp_update_user() never changes
+# user_login, so the row is updated through $wpdb, the user cache cleared
+# and, on a multisite, the super admins' list moved along: site_admins
+# holds logins), the display name, nickname and user_url where they were
+# the old name, the site at /<old>/ moved to /<new>/ (wp_blogs.path, its
+# siteurl and home) and the links to /<old>/ in that site's own posts.
+# Everything is checked before anything is written.
 #
 # Whose login: the user named by the old onionname, else the install's
 # owner (user 1, when it is the super admin, or the administrator of a
-# single site). The config's ONIONNAME is not always the admin's login: a
-# name changed after setup without the rename (a plain `onionname set`, a
-# hand edit) left ONIONNAME=alice beside an admin `testfa`, and the rename
-# after alice's collision found "no such user" (2026-12-11).
+# single site). The config's ONIONNAME was not always the owner's login: a
+# name once changed without the rename left ONIONNAME=alice beside an
+# owner `testfa` (2026-12-11).
 #
-# stdin: old, new, then "check" (say who would be renamed, change nothing)
-# or "rename". The last line of stdout is "Owner: <login>" or
+# stdin: old, new, the mode, then the site's onion address ("" for none:
+# links written with it are then left). Modes: "owner" (who the owner is;
+# no new name needed), "check" (would the rename work; changes nothing)
+# and "rename". The last line of stdout is "Owner: <login>" or
 # "Renamed: <login>"; a refusal is "Error: ..." on stderr, exit 1.
-WP_RENAME_USER_PHP = r"""
+WP_RENAME_SITE_PHP = r"""
 $in = explode("\n", file_get_contents("php://stdin"));
 $old = trim($in[0]);
 $new = isset($in[1]) ? trim($in[1]) : "";
 $mode = isset($in[2]) ? trim($in[2]) : "";
-if ($new === "") { fwrite(STDERR, "Error: no new login given\n"); exit(1); }
+$onion = isset($in[3]) ? trim($in[3]) : "";
+function op_fail($why) { fwrite(STDERR, "Error: " . $why . "\n"); exit(1); }
 $u = $old === "" ? false : get_user_by("login", $old);
 if (!$u) {
     $owner = get_user_by("id", 1);
     if ($owner && (is_multisite() ? is_super_admin($owner->ID) : user_can($owner, "manage_options"))) { $u = $owner; }
 }
-if (!$u) { fwrite(STDERR, "Error: WordPress has no user '" . $old . "' and no owner (user 1) to rename\n"); exit(1); }
+if (!$u) { op_fail("WordPress has no user '" . $old . "' and no owner (user 1)"); }
 $was = $u->user_login;
+if ($mode === "owner") { echo "Owner: " . $was . "\n"; exit(0); }
+if ($new === "") { op_fail("no new name given"); }
 $other = get_user_by("login", $new);
-if ($other && (int) $other->ID !== (int) $u->ID) { fwrite(STDERR, "Error: another WordPress user already has the login '" . $new . "'\n"); exit(1); }
+if ($other && (int) $other->ID !== (int) $u->ID) { op_fail("another WordPress user already has the login '" . $new . "'"); }
+$site = null;
+if (is_multisite() && $was !== $new) {
+    if (in_array($new, get_subdirectory_reserved_names(), true)) { op_fail("WordPress keeps the path /" . $new . "/ for itself"); }
+    if (get_sites(array("path" => "/" . $new . "/", "number" => 1))) { op_fail("another site is already at /" . $new . "/"); }
+    $found = get_sites(array("path" => "/" . $was . "/", "number" => 1));
+    $site = $found ? $found[0] : null;
+}
 if ($mode !== "rename") { echo "Owner: " . $was . "\n"; exit(0); }
 if ($was !== $new) {
     global $wpdb;
-    if (false === $wpdb->update($wpdb->users, array("user_login" => $new, "user_nicename" => sanitize_title($new)), array("ID" => $u->ID))) {
-        fwrite(STDERR, "Error: the database update failed\n"); exit(1);
+    $row = array("user_login" => $new, "user_nicename" => sanitize_title($new));
+    if ($u->display_name === $was) { $row["display_name"] = $new; }
+    $tail = "/" . $was . "/";
+    if (substr((string) $u->user_url, -strlen($tail)) === $tail) {
+        $row["user_url"] = substr($u->user_url, 0, -strlen($tail)) . "/" . $new . "/";
     }
+    if (false === $wpdb->update($wpdb->users, $row, array("ID" => $u->ID))) { op_fail("the database update failed"); }
+    if (get_user_meta($u->ID, "nickname", true) === $was) { update_user_meta($u->ID, "nickname", $new); }
     clean_user_cache($u->ID);
     if (is_multisite()) {
         $admins = (array) get_site_option("site_admins", array());
         $i = array_search($was, $admins, true);
         if ($i !== false) { $admins[$i] = $new; update_site_option("site_admins", array_values($admins)); }
     }
+    if ($site) {
+        $id = (int) $site->blog_id;
+        if (false === $wpdb->update($wpdb->blogs, array("path" => "/" . $new . "/"), array("blog_id" => $id))) {
+            op_fail("the login is now '" . $new . "', but the site could not be moved to /" . $new . "/");
+        }
+        clean_blog_cache($site);
+        switch_to_blog($id);
+        foreach (array("siteurl", "home") as $name) {
+            $value = (string) get_option($name);
+            $moved = preg_replace("#/" . preg_quote($was, "#") . "/?$#", "/" . $new, $value);
+            if ($moved !== $value) { update_option($name, $moved); }
+        }
+        $hosts = array($site->domain);
+        if ($onion !== "" && $onion !== $site->domain) { $hosts[] = $onion; }
+        foreach ($hosts as $host) {
+            $from = "://" . $host . "/" . $was . "/";
+            $to = "://" . $host . "/" . $new . "/";
+            $wpdb->query($wpdb->prepare(
+                "UPDATE $wpdb->posts SET post_content = REPLACE(post_content, %s, %s), guid = REPLACE(guid, %s, %s)",
+                $from, $to, $from, $to));
+        }
+        restore_current_blog();
+        wp_cache_flush();
+        do_action("cache_enabler_clear_complete_cache");
+    }
 }
 echo "Renamed: " . $was . "\n";
 """
 
-# What the admin's rename answered: *login* is the login it found (the
-# one renamed, or that would be), *error* why not.
-AdminRename = collections.namedtuple("AdminRename", "ok login error")
+# What WordPress answered about the owner or the rename: *login* is the
+# owner's login it found (the one renamed, or that would be), *error*
+# why not.
+SiteRename = collections.namedtuple("SiteRename", "ok login error")
 
 # A login as it may be shown and logged: what comes back is the
 # container's to choose.
@@ -342,48 +392,65 @@ def _last_line(text: str) -> str:
     return lines[-1] if lines else ""
 
 
-def _admin_rename(old_login, new_login, mode, *, docker, log) -> AdminRename:
-    ok, _reason = validate_onionname(new_login)
+def _site_rename(old_login, new_login, mode, *, docker, log, onion_addr="") -> SiteRename:
     # The old name only finds the user; one that is no onionname finds none.
     old = old_login if validate_onionname(old_login)[0] else ""
-    if not ok:
-        log(f"ERROR: {new_login!r} is not a valid onionname; the admin is not renamed")
-        return AdminRename(False, "", "the new name is not a valid onionname")
+    if mode != "owner" and not validate_onionname(new_login)[0]:
+        log(f"ERROR: {new_login!r} is not a valid onionname; the site is not renamed")
+        return SiteRename(False, "", "the new name is not a valid onionname")
+    from onionpress import key_manager
+    onion = onion_addr if key_manager.is_valid_onion_address(onion_addr or "") else ""
     # --url as the provisioning's calls have it: without it wp-config's
     # HTTP_HOST warning is the first thing on stderr.
-    r = _run_wp(docker, ["eval", WP_RENAME_USER_PHP, "--url=http://localhost/"],
-                input=f"{old}\n{new_login}\n{mode}", timeout=30)
+    r = _run_wp(docker, ["eval", WP_RENAME_SITE_PHP, "--url=http://localhost/"],
+                input=f"{old}\n{new_login if mode != 'owner' else ''}\n{mode}\n{onion}",
+                timeout=60)
     if r.returncode != 0:
         # The reason is wp-cli's last line, after any PHP notice: the
         # first 200 characters once held only a warning and "Err".
         error = _last_line(r.stderr) or _last_line(r.stdout) or "WordPress did not answer"
         if error.startswith("Error: "):
             error = error[len("Error: "):]
-        return AdminRename(False, "", error[:300])
+        return SiteRename(False, "", error[:300])
     marker, _, login = _last_line(r.stdout).partition(": ")
     if marker not in ("Owner", "Renamed") or not _SHOWN_LOGIN.fullmatch(login):
         login = ""
-    return AdminRename(True, login, "")
+    return SiteRename(True, login, "")
 
 
-def check_admin_rename(old_login: str, new_login: str, *, docker,
-                       log: Callable[[str], None]) -> AdminRename:
-    """Would rename_wp_user work? Changes nothing: asked before a new
-    onionname is registered and recorded, so a rename that cannot be done
-    (WordPress down, the login taken) leaves no name half changed."""
-    return _admin_rename(old_login, new_login, "check", docker=docker, log=log)
+def site_owner_login(old_login: str = "", *, docker,
+                     log: Callable[[str], None] = lambda _m: None) -> str:
+    """The login of the site's owner as WordPress has it (the name the
+    site really goes by), or "" when WordPress does not say (not running,
+    not installed)."""
+    try:
+        return _site_rename(old_login, "", "owner", docker=docker, log=log).login
+    except Exception as e:      # no docker, a timeout: not answering
+        log(f"onionname: WordPress was not asked for the owner: {e}")
+        return ""
 
 
-def rename_wp_user(old_login: str, new_login: str, *, docker,
-                   log: Callable[[str], None]) -> AdminRename:
-    """Rename the WordPress admin to *new_login* (a valid onionname,
-    checked here again): the user whose login is *old_login*, else the
-    install's owner."""
-    result = _admin_rename(old_login, new_login, "rename", docker=docker, log=log)
+def check_site_rename(old_login: str, new_login: str, *, docker,
+                      log: Callable[[str], None]) -> SiteRename:
+    """Would rename_site work? Changes nothing: asked before the new name
+    is registered, so a rename that cannot be done (WordPress down, the
+    login or the path taken) leaves no name half changed."""
+    return _site_rename(old_login, new_login, "check", docker=docker, log=log)
+
+
+def rename_site(old_login: str, new_login: str, *, docker,
+                log: Callable[[str], None], onion_addr: str = "") -> SiteRename:
+    """Rename the site to *new_login* (a valid onionname, checked here
+    again): the owner's login and the site at /<old>/, see
+    WP_RENAME_SITE_PHP. *onion_addr*: the address whose links to the old
+    path are rewritten too."""
+    result = _site_rename(old_login, new_login, "rename", docker=docker, log=log,
+                          onion_addr=onion_addr)
     if result.ok:
-        log(f"WordPress admin renamed: {result.login or old_login!r} -> {new_login!r}")
+        log(f"Site renamed: {result.login or old_login!r} -> {new_login!r} "
+            "(the owner's login and the site's path)")
     else:
-        log(f"WARNING: renaming the WordPress admin to {new_login!r} failed: {result.error}")
+        log(f"WARNING: renaming the site to {new_login!r} failed: {result.error}")
     return result
 
 

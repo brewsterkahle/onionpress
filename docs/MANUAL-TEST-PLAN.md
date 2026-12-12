@@ -193,9 +193,10 @@ T0 covers the headless path. This is the GUI path and the first-run details.
     error, and setting up again works.
   - Choose an onionname. With OnionHeaven off, the window says the name
     wasn't registered and why (`ONIONNAME_OFF_NOTE`).
-  - `onionname set --rename-admin` (the collision dialog's path, with a
-    test OnionHome) renames the admin, and you can log in with the new
-    name.
+  - `onionname set OTHER` on a set-up site is refused (the name is
+    fixed). `onionname set NAME --rename-site` (the collision dialog's
+    path, with a test OnionHome, for a name that is not registered)
+    moves the site to `/NAME/`, and you can log in with the new name.
 - [ ] **#527: Open Site / Settings / Onion now go through the file://
       redirect page on the Mac.** Check them in Safari, in Firefox, and
       with Tor Browser as the browser choice. Each logs in and never

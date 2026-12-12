@@ -136,6 +136,10 @@ _MARK_PENDING = "\u00B7"  # ·
 # Main window class
 # ---------------------------------------------------------------------------
 
+# Under the onionname field: the name is three things and fixed for good
+# (app_commands.onionname_set).
+USER_HELP = "Also your site's path and WordPress login. It cannot be changed later."
+
 class SetupProgressWindow(AppKit.NSObject):
     """Safe setup progress window using only standard AppKit controls."""
 
@@ -298,6 +302,13 @@ class SetupProgressWindow(AppKit.NSObject):
         )
         self._user_hint.setHidden_(True)
         self.welcome_view.addSubview_(self._user_hint)
+        # What the name is, on the hint's line (swapped with it, as the
+        # prefix's help is): it cannot be changed once the site is set up.
+        self._user_help = _label(
+            NSMakeRect(field_x, y, field_w, 14),
+            USER_HELP, font=_sys(10), color=_TEXT_SECONDARY,
+        )
+        self.welcome_view.addSubview_(self._user_help)
 
         # Password
         y -= 22
@@ -643,13 +654,16 @@ class SetupProgressWindow(AppKit.NSObject):
         if name and self._user_field:
             self._user_field.setStringValue_(name)
             self.admin_user = name
-            if self._user_hint:
-                self._user_hint.setHidden_(True)
+            self._show_user_hint("")
 
     def _show_user_hint(self, message):
+        """Show or clear the onionname's validation hint, in place of the
+        help text on its line."""
         if self._user_hint:
             self._user_hint.setStringValue_(message)
-            self._user_hint.setHidden_(False)
+            self._user_hint.setHidden_(not message)
+        if getattr(self, "_user_help", None):
+            self._user_help.setHidden_(bool(message))
 
     def _show_prefix_hint(self, message):
         """Show or clear the address-prefix validation hint.
@@ -748,7 +762,6 @@ class SetupProgressWindow(AppKit.NSObject):
                 missing = True
             else:
                 self._show_user_hint("")  # clear any prior error
-                self._user_hint.setHidden_(True)
         if not self.admin_pass:
             red_placeholder = AppKit.NSAttributedString.alloc().initWithString_attributes_(
                 "Choose a password", {

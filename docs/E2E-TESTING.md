@@ -491,7 +491,8 @@ what this host could test without starting anything.
      write allowlisted), their results carrying the request id, and what
      `status.json` and `config-current.json` show WordPress.
    - **e, onionnames** (#527, #554): the setup's name recorded, never
-     registered; `onionname set --rename-admin` renames the login.
+     registered; `onionname set` refuses another name once the site is
+     set up, and `--rename-site` renames login and path together.
    - **f, keys** (#311): damaged C Tor files re-derived with the same
      address; garbage, small-order and bit-255 keys refused; a valid
      import moving the address (last in the module).

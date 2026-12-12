@@ -434,50 +434,74 @@ ONIONNAME_MENU_TITLE = "Choose an Onionname…"
 
 
 class OnionnamePrompt(NamedTuple):
-    """The pick-an-onionname dialog: a name field starting as *prefill*
-    (the current name, to edit: never a suggestion), *use* (the default
-    button) and *other*. *rename_label*, when not empty, is an unticked
-    checkbox: the WordPress login is renamed only when the owner ticks
-    it."""
+    """The onionname dialog: a name field starting as *prefill* (the
+    current name, to edit: never a suggestion), *use* (the default
+    button) and *other*."""
     title: str
     body: str
     use: str
     other: str
-    rename_label: str
     prefill: str = ""
 
 
-def onionname_prompt(name: str, suggestions=(), *, context: str = "collision") -> OnionnamePrompt:
-    """The dialog's one wording. *context*: "collision" (the daemon found
-    *name* taken: *other* leaves it unregistered for good, `onionname
-    skip`), "setup" (taken during the first run, no WordPress login yet:
-    *other* installs under it unregistered) or "menu" (the owner opened
-    it: *other* is Cancel; "menu-taken" when the name typed there was
-    taken: *name* is that name, not the login)."""
+def onionname_prompt(name: str, suggestions=(), *, context: str = "collision",
+                     site: str = "") -> OnionnamePrompt:
+    """The dialog's one wording. The onionname is fixed once the site is
+    set up (it is the site's path and the owner's login too), so after
+    setup the dialog offers the rename of the whole site, and only for a
+    name that is not registered. *context*: "setup" (*name* taken during
+    the first run, nothing installed yet: any other name may be typed;
+    *other* installs under it unregistered), "collision" (the daemon
+    found the site's *name* taken: *use* renames the site, *other* leaves
+    it unregistered for good, `onionname skip`), "menu" (the owner opened
+    it for the site's unregistered *name*: that name unchanged is tried
+    again, another one renames the site; *other* is Cancel) or
+    "menu-taken" (the *name* typed for the rename was taken too; *site*
+    is the site's name)."""
     free = [s for s in (suggestions or []) if isinstance(s, str) and s][:3]
     what = ("An onionname is a short name OnionHome points at your site's onion "
             "address. Your site works without one, at its onion address.")
-    if context == "menu":
+    site = site or name
+    rename = (f"To rename the site, type a new name: OnionPress registers it, moves the "
+              f"site from /{site}/ to the new name's path and changes your WordPress "
+              f"login to it. Links to /{site}/ stop working.")
+    if context == "setup":
+        title = f"The onionname '{name}' is already taken"
+        body = (f"Another site registered '{name}' first. " + what +
+                f"\n\nChange '{name}' into a name to register. The name is also your "
+                "site's path and your WordPress login, and is fixed once the site is set up.")
+        use, other = "Use This Name", "Decide Later"
+    elif context == "menu":
         title = "Choose an onionname"
-        body = what + (f"\n\n'{name}' is not registered." if name else "")
-        other = "Cancel"
+        body = what
+        if name:
+            body += (f"\n\nYour site is '{name}': that is its path (/{name}/) and your "
+                     f"WordPress login, and it is not registered. Leave the name as it is "
+                     f"to try registering '{name}' again.\n\n" + rename)
+        else:
+            body += "\n\nType the name to register."
+        use, other = "Use This Name", "Cancel"
+    elif context == "menu-taken":
+        title = f"The onionname '{name}' is already taken"
+        body = (f"Another site registered '{name}' first. Nothing was changed: your site "
+                f"is still '{site}'.\n\nChange '{name}' into another name to rename the "
+                "site to.")
+        use, other = "Rename the Site", "Cancel"
     else:
         title = f"The onionname '{name}' is already taken"
-        body = f"Another site registered '{name}' first. " + what
-        other = {"setup": "Decide Later", "menu-taken": "Cancel"}.get(
-            context, "Don't Register a Name")
-    body += ("\n\nType the name to register." if context == "menu" else
-             f"\n\nChange '{name}' into a name to register.")
+        body = (f"Another site registered '{name}' with OnionHome first, so that name "
+                f"cannot point at your site. Nothing is wrong with the site: it works at "
+                f"its onion address, its path is /{name}/ and you log in as '{name}'. "
+                f"A site's name is fixed once it is set up.\n\n" + rename)
+        use, other = "Rename the Site", "Keep the Site as It Is"
     if free:
         body += " Free right now: " + ", ".join(free) + "."
     if context == "setup":
         body += f"\n\n“{other}” sets the site up as '{name}' without a registered name."
     elif context == "collision":
-        body += (f"\n\n“{other}” keeps the site as it is and stops asking. You can pick a "
-                 f"name later with “{ONIONNAME_MENU_TITLE}” in the OnionPress menu.")
-    rename = (f"Also rename my WordPress login from '{name}' to the new name"
-              if name and context in ("collision", "menu") else "")
-    return OnionnamePrompt(title, body, "Use This Name", other, rename, prefill=name or "")
+        body += (f"\n\n“{other}” leaves '{name}' unregistered and stops asking. You can "
+                 f"rename the site later with “{ONIONNAME_MENU_TITLE}” in the OnionPress menu.")
+    return OnionnamePrompt(title, body, use, other, prefill=name or "")
 
 
 def onionname_answer_usable(typed: str, name: str, context: str) -> bool:
@@ -527,8 +551,8 @@ def onionname_choice_due(state: Optional[dict]) -> bool:
             and choice == "yes")
 
 
-def onionname_set_notice(answer: Optional[dict], old_name: str = "") -> Notice:
-    """What `onionname set NAME [--rename-admin] --json` answered, for the
+def onionname_set_notice(answer: Optional[dict]) -> Notice:
+    """What `onionname set NAME [--rename-site] --json` answered, for the
     owner who just picked the name."""
     answer = answer or {}
     name = answer.get("name") or ""
@@ -538,10 +562,12 @@ def onionname_set_notice(answer: Optional[dict], old_name: str = "") -> Notice:
     else:
         title = f"'{name}' Is Not Registered Yet"
         body = answer.get("note") or ""
-    if answer.get("admin_renamed"):
-        body += f"\n\nYour WordPress login is now '{name}'."
-    elif old_name and old_name != name:
-        body += f"\n\nYour WordPress login is still '{old_name}'."
+    if answer.get("site_renamed"):
+        was = answer.get("site_name_was") or ""
+        body += (f"\n\nYour site moved{' from /' + was + '/' if was else ''} to /{name}/ "
+                 f"and your WordPress login is now '{name}'.")
+    elif answer.get("registered") and answer.get("note"):
+        body += "\n\n" + answer["note"]
     return Notice(title, body.strip())
 
 

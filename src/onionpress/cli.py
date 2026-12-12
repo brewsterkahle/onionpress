@@ -1937,19 +1937,21 @@ def _add_onionname(sub, name):
                                                    "whether it is registered")
     p_show.add_argument("--json", action="store_true", help="As JSON")
     p_set = onionname_sub.add_parser(
-        "set", help="Pick (another) onionname: checked, registered with OnionHome "
-                    "while the site is running, recorded in the config; a taken "
-                    "name is refused with suggestions (exit 2)")
+        "set", help="Register the site's onionname with OnionHome and record it. "
+                    "The name is fixed once the site is set up (it is the site's "
+                    "path and the owner's login too): another NAME is then refused "
+                    "(exit 2), as is a taken one, with suggestions")
     p_set.add_argument("name", metavar="NAME")
-    p_set.add_argument("--rename-admin", action="store_true",
-                       help="Rename the WordPress admin to NAME too (after a collision): "
-                            "the user whose login is the current onionname, else the "
-                            "install's owner; checked first, so a rename that cannot be "
-                            "done changes nothing")
+    p_set.add_argument("--rename-site", action="store_true",
+                       help="For a site whose name is not registered (it was taken): "
+                            "rename the whole site to NAME, which must register: the "
+                            "owner's WordPress login and the site's path /NAME/. Checked "
+                            "first, so a rename that cannot be done changes nothing")
     p_set.add_argument("--json", action="store_true", help="As JSON")
     p_skip = onionname_sub.add_parser(
         "skip", help="Leave the recorded onionname unregistered and stop asking "
-                     "for another (after a taken name); `set NAME` picks one later")
+                     "for another (after a taken name); `set NAME --rename-site` "
+                     "renames the site later")
     p_skip.add_argument("--json", action="store_true", help="As JSON")
     p_release = onionname_sub.add_parser(
         "release", help="Give a name this address holds at OnionHome back (one left "
@@ -1977,7 +1979,7 @@ def _run_onionname(run):
                                               json_output=args.json, out=sys.stdout)
     return app_commands.onionname_set(args.name, paths, docker, os_name, log,
                                       json_output=args.json, out=sys.stdout,
-                                      rename_admin=args.rename_admin)
+                                      rename_site=args.rename_site)
 
 
 def _add_site(sub, name):
