@@ -51,7 +51,7 @@ DATA_DIR="$HOME/.onionpress"
 # it starts with `KEY=`; the first such line wins; the value is everything
 # after its first `=`, blanks around it trimmed. $2 (default empty) when
 # no line names KEY. Always succeeds, so `x=$(config_value K)` is safe
-# under `set -e`. Identical in the three launcher scripts
+# under `set -e`. Identical in both launchers
 # (tests/test_config_one_reader.py).
 config_value() {
     local line value
@@ -229,8 +229,11 @@ export LIMA_HOME="$COLIMA_HOME/_lima"
 mkdir -p "$LIMA_HOME"
 export LIMA_INSTANCE="onionpress"
 export DOCKER_HOST="unix://$COLIMA_HOME/default/docker.sock"
-# Also where Colima's own `docker context` create/use/rm calls land: never
-# the user's ~/.docker (see launcher.sh).
+# Also where Colima's own `docker context` create/use/rm calls land: every
+# start creates a "colima" context (made current unless --activate=false)
+# and every stop removes it, in whichever DOCKER_CONFIG Colima inherits.
+# Ours, so the user's ~/.docker (and a "colima" context of their own) is
+# never touched.
 export DOCKER_CONFIG="$DATA_DIR/docker-config"
 export TZ="$(readlink /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||' || echo UTC)"
 
@@ -324,17 +327,6 @@ for _img_var in ONIONPRESS_TOR_IMAGE ONIONPRESS_WORDPRESS_IMAGE; do
     fi
 done
 unset _img_var _img_val
-
-# True when the stack points at images built on this machine rather than
-# published ones. Every `docker pull` / `docker compose pull` below is gated
-# on this: without the gate they overwrite a local tag with the registry's
-# copy, so a developer would build an image, start the app, and silently test
-# someone else's build. The rule itself (a reference not on ghcr.io, from the
-# environment or ~/.onionpress/config) is onionpress.containers.using_local_images,
-# asked through the CLI (Phase 4, #120).
-using_local_images() {
-    bundled_python -m onionpress.cli --data-dir "$DATA_DIR" using-local-images
-}
 
 # Analytics directory — bind-mounted into the tor container so analytics
 # data survives VM deletion.  Lives under shared/ which is already
@@ -762,6 +754,16 @@ colima_start_with_vm_settings() {
 install_docker() {
     log "Container runtime initialization required"
 
+    # Colima's VZ backend is Apple's Virtualization framework: macOS 13+.
+    local macos_major
+    macos_major=$(sw_vers -productVersion 2>/dev/null | cut -d '.' -f 1)
+    if [ -n "$macos_major" ] && [ "$macos_major" -lt 13 ] 2>/dev/null; then
+        log "ERROR: macOS 13+ required (this is $(sw_vers -productVersion))"
+        echo "ERROR: OnionPress requires macOS 13 (Ventura) or later." >&2
+        echo "Your macOS version: $(sw_vers -productVersion)" >&2
+        exit 1
+    fi
+
     # Read VM memory from config (default: 2 GB — the stack idles at ~840 MB)
     VM_MEMORY=2
     VM_CPU=2
@@ -776,18 +778,34 @@ install_docker() {
         fi
     fi
 
-    # Diffdisk cap (issue #230), same rule as launcher.sh: 20 GiB unless
-    # VM_DISK is set in ~/.onionpress/config before first launch. The cap is
-    # baked in at VM creation, so this fallback path has to pass it too or
-    # a VM created here gets Lima's 100 GiB default.
+    # Diffdisk cap (issue #230): 20 GiB unless VM_DISK is set in
+    # ~/.onionpress/config before first launch. The cap is baked in at VM
+    # creation; without it Lima gives the VM 100 GiB.
     local VM_DISK=20 _cfg_disk
     if [ -f "$DATA_DIR/config" ]; then
         _cfg_disk=$(config_value VM_DISK)
         [ -n "$_cfg_disk" ] && VM_DISK="$_cfg_disk"
     fi
+
+    # A hub (its key imported before the first launch): 5 GB of memory,
+    # kept in the config so the next start's VM size check keeps it, and a
+    # 100 GiB diffdisk, since takeover containers (~50 MB each) pile up on
+    # a busy hub. Admins of large hubs set VM_DISK before the first launch.
+    local hub_key="$DATA_DIR/shared/vanity-keys/oheavenfhbohpdjijmxo3xgvvuo6eleyhhorbompoycle6x5eajlp7qd.onion"
+    if [ -d "$hub_key" ]; then
+        if [ "$VM_MEMORY" -lt 5 ] 2>/dev/null; then
+            log "OnionHeaven key found: creating the VM with 5GB of memory"
+            VM_MEMORY=5
+            bundled_python -m onionpress.cli --data-dir "$DATA_DIR" config set VM_MEMORY 5 \
+                >> "$LOG_FILE" 2>&1 || log "WARNING: could not keep VM_MEMORY=5 in the config"
+        fi
+        if [ "$VM_DISK" -lt 100 ] 2>/dev/null; then
+            log "OnionHeaven key found: a 100GB diffdisk for takeover containers (VM_DISK in the config overrides it before the first launch)"
+            VM_DISK=100
+        fi
+    fi
     log "Creating the Colima VM with a ${VM_DISK}GB diffdisk cap"
 
-    # Should not happen if launcher worked, but handle it
     if colima_start_with_vm_settings "$VM_CPU" "$VM_MEMORY" "$VM_DISK"; then
         touch "$COLIMA_HOME/.initialized"
         log "Container runtime initialized successfully"
@@ -1146,6 +1164,79 @@ onion_address_line() {
 # CLI subcommands: setup, backup, restore, reset
 # ===========================================================================
 
+# The VM, up and answering on our own socket: the one place OnionPress
+# starts Colima (issue #545). `start` runs it before the containers; the
+# app bundle's launcher.sh runs it as `start-vm` while the MenubarApp
+# shows its gray icon, because the menubar waits for the daemon's
+# runtime_ready (Colima's .initialized, then `docker info`) before it
+# runs `start`, or shows a first run's welcome screen. Creates the VM on
+# a first run (install_docker), starts a stopped one with the config's
+# size, restarts a running one whose size the config changed.
+#
+# One at a time: launcher.sh's `start-vm` and the menubar's `start` are two
+# processes, and the menubar runs `start` once it has waited 3 minutes for
+# the runtime, whether or not `start-vm` is still inside `colima start` (a
+# slow boot, a first run's image download). The second `colima start` on
+# the instance then failed at once and `start` exited 1 within seconds,
+# before the Docker wait and the VM recovery of start_containers. The
+# lock is a file holding the PID, made with noclobber; a later caller
+# waits for as long as the holder lives (Colima has its own time limits)
+# and then finds the VM as the holder left it. A holder that died (every
+# `exit` in here) leaves a lock whose PID is gone or is no launcher any
+# more: that one is taken over.
+VM_START_LOCK="$DATA_DIR/.vm-start.lock"
+
+vm_start_lock_holder() {
+    local holder
+    holder=$(tr -d '[:space:]' < "$VM_START_LOCK" 2>/dev/null)
+    [[ "$holder" =~ ^[0123456789]{1,10}$ ]] || return 1
+    [ "$holder" != "$$" ] || return 1
+    kill -0 "$holder" 2>/dev/null || return 1
+    # A recycled PID is some other program.
+    case "$(ps -p "$holder" -o command= 2>/dev/null)" in
+        *onionpress*) echo "$holder" ;;
+        *) return 1 ;;
+    esac
+}
+
+take_vm_start_lock() {
+    local holder waited=0
+    while ! ( set -C; echo $$ > "$VM_START_LOCK" ) 2>/dev/null; do
+        if holder=$(vm_start_lock_holder); then
+            [ "$waited" -ne 0 ] || log "Another OnionPress start (PID $holder) is bringing the VM up: waiting for it"
+            sleep 2
+            waited=$((waited + 2))
+        else
+            # Not a live holder. A lock just made may not have its PID
+            # yet: look once more before taking it for a dead one's.
+            sleep 1
+            vm_start_lock_holder >/dev/null || rm -f "$VM_START_LOCK"
+        fi
+    done
+    [ "$waited" -eq 0 ] || log "The other start is done with the VM after ${waited}s"
+}
+
+release_vm_start_lock() {
+    [ "$(tr -d '[:space:]' < "$VM_START_LOCK" 2>/dev/null)" != "$$" ] || rm -f "$VM_START_LOCK"
+}
+
+start_vm() {
+    take_vm_start_lock
+
+    if ! RUNTIME=$(detect_container_runtime); then
+        install_docker || exit $?
+        # Re-detect after install
+        RUNTIME=$(detect_container_runtime) || { log "ERROR: Container runtime still not available after install"; exit 1; }
+    fi
+
+    log "Detected container runtime: $RUNTIME"
+
+    # Point DOCKER_HOST at our own VM's socket (never a foreign Colima)
+    ensure_docker_socket || true
+
+    release_vm_start_lock
+}
+
 main() {
     launcher_environment
     case "${1:-start}" in
@@ -1197,17 +1288,8 @@ main() {
                 --launcher "$SCRIPT_DIR/onionpress" >> "$LOG_FILE" 2>&1 \
                 || log "WARNING: the OnionPress daemon could not be started (see $LOG_FILE)"
 
-            # Detect container runtime (install if needed on first run)
-            if ! RUNTIME=$(detect_container_runtime); then
-                install_docker || exit $?
-                # Re-detect after install
-                RUNTIME=$(detect_container_runtime) || { log "ERROR: Container runtime still not available after install"; exit 1; }
-            fi
-
-            log "Detected container runtime: $RUNTIME"
-
-            # Point DOCKER_HOST at our own VM's socket (never a foreign Colima)
-            ensure_docker_socket || true
+            # The VM (created on a first run)
+            start_vm
 
             # Setup database passwords (generates random passwords on first run)
             setup_db_passwords
@@ -1408,6 +1490,12 @@ main() {
             # Tor Browser / Settings (logged in), and the onionname (show
             # | set NAME).
             bundled_python -m onionpress.cli --data-dir "$DATA_DIR" "$1" "${@:2}"
+            ;;
+
+        start-vm)
+            # The app bundle's launcher.sh, while the MenubarApp boots:
+            # the VM alone, no daemon and no containers (start_vm).
+            start_vm
             ;;
 
         start-tor)

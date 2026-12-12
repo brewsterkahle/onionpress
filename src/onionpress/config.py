@@ -34,7 +34,7 @@ DEFAULTS = {
     "INSTALL_IA_PLUGIN": "yes",
     "LAUNCH_ON_LOGIN": "yes",
     "PREVENT_SLEEP": "normal",
-    "VM_MEMORY": "1",
+    "VM_MEMORY": "2",
     "VM_CPU": "2",
     "CLOUDFLARE_TUNNEL_TOKEN": "",
     # On by default; empty reads as "yes" too, only "no" turns it off

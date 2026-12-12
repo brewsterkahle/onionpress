@@ -370,7 +370,8 @@ def cmd_update(paths, log, *, check: bool = False, yes: bool = False,
     or a downgrade) and its package matches the release's SHA256SUMS
     (updater.check_release, fetch_deb / download_and_install).
 
-    The install step is the platform's. A Mac's bundle is replaced by the
+    The install step is the platform's (_update_mac, _update_linux): the
+    checks and the question before it are shared. A Mac's bundle is replaced by the
     staged bundle swap (updater.download_and_install: the new bundle is
     copied beside the old one and renamed into place last, since this
     very process runs out of the bundle being replaced; the menubar
@@ -461,10 +462,20 @@ def cmd_update(paths, log, *, check: bool = False, yes: bool = False,
             print("Aborted.")
             return 0
 
-    if not mac:
-        return _update_linux(paths, log, release, current, launcher, force=force,
-                             json_output=json_output)
+    if mac:
+        return _update_mac(paths, log, release, current, app_path,
+                           json_output=json_output)
+    return _update_linux(paths, log, release, current, launcher, force=force,
+                         json_output=json_output)
 
+
+def _update_mac(paths, log, release, current, app_path, *, json_output):
+    """A Mac's install: the staged bundle swap (updater.download_and_install:
+    the new bundle is copied beside the old one and renamed into place
+    last), the daemon stopped around the swap. {"error",
+    "permission_denied"} when another account owns the bundle."""
+    from . import confirm as _confirm, updater
+    latest = release.version
     log(f"Update: downloading and installing v{latest}...")
     if not json_output:
         print(f"Downloading and installing v{latest}...")
@@ -686,11 +697,14 @@ def cmd_uninstall(paths, docker, log, launcher, *, check: bool = False,
         go_on, backup_path = offer_backup_before_uninstall(docker, launcher, log)
         if not go_on:
             return 1
+    app = {}
     remaining = _uninstall.run(paths, docker, log, launcher,
-                               out=sys.stderr if json_output else sys.stdout, os_name=os_name)
+                               out=sys.stderr if json_output else sys.stdout, os_name=os_name,
+                               app_out=app)
     if not json_output:
-        print("OnionPress has been uninstalled." + (
-            " Move OnionPress.app to the Trash." if os_name == "macos" else ""))
+        from .ui_client import uninstall_app_line
+        line = uninstall_app_line(app)
+        print("OnionPress has been uninstalled." + (f" {line}" if line else ""))
         if remaining:
             from . import onionheaven
             print("Note: " + onionheaven.describe_remaining(remaining))
@@ -698,6 +712,7 @@ def cmd_uninstall(paths, docker, log, launcher, *, check: bool = False,
             print(f"\nYour backup is at: {backup_path}")
             print(f"Use it to restore: onionpress restore {backup_path}")
     return _confirm.answer_ok(json_output, remaining=remaining,
+                              **({"app": app} if app else {}),
                               **({"backup": backup_path} if backup_path else {}))
 
 
@@ -807,12 +822,20 @@ class OnionPressCLI:
         return result.returncode
 
     def cmd_backup(self, password: str, output_path: str = None, username: str = None,
-                   *, check: bool = False, json_output: bool = False) -> int:
+                   *, check: bool = False, json_output: bool = False,
+                   static_site: str = None) -> int:
         """Create a backup. `--check` verifies the credentials and says
         what the backup would be ({"ok": true, "filename", "output",
-        "address", "username"}) without making one: the menubar's Backup...
-        asks that before its save panel."""
+        "address", "username", and "static_site" when there is one) without making one: the
+        menubar's Backup... asks that before its save panel.
+
+        A static site at the root (`onionpress site publish`) goes into
+        the backup when the owner says so: *static_site* "yes" or "no"
+        (--static-site). Not said: the check's "static_site" (its files
+        and bytes; None without one) has a UI ask, a terminal is asked
+        here, and a run that can ask nobody takes it and says so."""
         from . import confirm as _confirm
+        from . import static_site as _static_site
         from .backup import (create_backup, backup_filename, verify_wp_admin,
                              get_admin_username, unchecked_notes, served_onion_address)
         if not username:
@@ -831,10 +854,23 @@ class OnionPressCLI:
             if not check:
                 os.makedirs(backups_dir, exist_ok=True)
             output_path = os.path.join(backups_dir, filename)
+        site = _static_site.backup_facts(self.paths.data_dir, self.docker)
         if check:
             return _confirm.answer_ok(
-                json_output, text=f"OK: {username} verified; the backup would be {output_path}",
-                filename=filename, output=output_path, address=addr, username=username)
+                json_output, text=f"OK: {username} verified; the backup would be {output_path}"
+                + (f"\n{static_site_question(site)}" if site and not static_site else ""),
+                filename=filename, output=output_path, address=addr, username=username,
+                **({"static_site": site} if site else {}))
+        take_site = False
+        if site:
+            if static_site in ("yes", "no"):
+                take_site = static_site == "yes"
+            elif not json_output and sys.stdin.isatty() and sys.stderr.isatty():
+                take_site = ask_static_site(site)
+            else:
+                take_site = True
+                print("The static site at the root goes into this backup "
+                      "(--static-site no leaves it out).", file=sys.stderr)
         try:
             metadata = create_backup(
                 onion_address=addr,
@@ -851,6 +887,7 @@ class OnionPressCLI:
                 include_hub_data=True,
                 include_host_secrets=True,
                 include_onion_key=True,
+                include_static_site=take_site,
             )
         except Exception as e:
             self.log(f"Backup failed: {e}")
@@ -869,7 +906,13 @@ class OnionPressCLI:
             size = os.path.getsize(output_path)
         except OSError:
             size = 0
-        return _confirm.answer_ok(json_output, output=output_path, bytes=size, notes=notes)
+        in_backup = isinstance(metadata, dict) and isinstance(metadata.get("static_site"), dict)
+        if site:
+            print("The static site is in the backup." if in_backup
+                  else "The static site is NOT in the backup.")
+        site_fact = {"static_site": "included" if in_backup else "left-out"} if site else {}
+        return _confirm.answer_ok(json_output, output=output_path, bytes=size, **site_fact,
+                                  notes=notes)
 
     def cmd_restore_check(self, password: str, backup_path: str, hub_recovery_key: str,
                           confirmed, json_output: bool) -> int:
@@ -1590,6 +1633,9 @@ def cmd_settings_page_backup(output_path: str, password: str, data_dir: str,
             get_admin_username(data_dir=data_dir, log=log, docker=docker),
             password, output_path, __version__, log, docker=docker,
             include_hub_data=False, include_host_secrets=False,
+            # Nobody to ask, and a static site is the host's to publish:
+            # the page's restore would not put it back.
+            include_static_site=False,
             include_onion_key=False)
     except SettingsPageBackupRefused as e:
         return _confirm.answer_error(e, json_output, code=_confirm.EXIT_REFUSED)
@@ -1795,9 +1841,13 @@ def _run_address(run):
 def _add_logs(sub, name):
     p = sub.add_parser(
         name,
-        help="Follow the container logs; with --app, --launcher or --web print "
-             "the end of that OnionPress log instead (-n N lines, -f to follow)")
+        help="Follow the container logs; with --all, --app, --launcher or --web print "
+             "the end of the OnionPress logs instead (-n N lines, -f to follow)")
     which = p.add_mutually_exclusive_group()
+    which.add_argument("--all", dest="which", action="store_const", const="all",
+                       help="Every OnionPress log as one: the daemon's, the launcher's, the "
+                            "menu bar's or tray's, each line tagged with its source, in time "
+                            "order (what View Logs shows; the one to send with a bug report)")
     which.add_argument("--app", dest="which", action="store_const", const="app",
                        help="The app's log (the Mac daemon's loops; on Linux onionpress.log)")
     which.add_argument("--launcher", dest="which", action="store_const", const="launcher",
@@ -1857,24 +1907,31 @@ def _add_open(sub, name):
         name,
         help="Open the site in a browser, logged in as the owner: site (local), "
              "admin (wp-admin), settings (the OnionPress Settings page) or onion "
-             "(the .onion address, in Tor Browser where it is installed)")
-    p.add_argument("what", choices=("site", "admin", "settings", "onion"))
+             "(the .onion address, in Tor Browser where it is installed); "
+             "get-tor-browser opens Tor Browser's download page")
+    p.add_argument("what", choices=("site", "admin", "settings", "onion", "get-tor-browser"))
     p.add_argument("--json", action="store_true",
                    help="The answer as one JSON object (ok and browser; paste_url when "
-                        "Tor Browser runs and takes no new tab; error and no_browser)")
+                        "Tor Browser runs and takes no new tab; error, and needs: "
+                        "tor-browser with download_url when there is no browser for it)")
+    p.add_argument("--extension-wait", type=int, default=0, metavar="SECONDS",
+                   help="Mac, onion: without Tor Browser, give a browser extension this "
+                        "long to check in before choosing Brave or none")
 
 
 def _run_open(run):
     from . import app_commands
     paths, _log, docker, _os_name = _app_setup(run)
     return app_commands.open_command(run.args.what, paths, docker,
-                                     json_output=run.args.json, out=sys.stdout)
+                                     json_output=run.args.json, out=sys.stdout,
+                                     extension_wait=max(0, min(run.args.extension_wait, 60)))
 
 
 def _add_onionname(sub, name):
     p = sub.add_parser(
         name,
-        help="The site's onionname (its OnionHome name): show | set NAME [--json]")
+        help="The site's onionname (its OnionHome name): show | set NAME | "
+             "release NAME [--json]")
     onionname_sub = p.add_subparsers(dest="onionname_command")
     p_show = onionname_sub.add_parser("show", help="The recorded name, address and "
                                                    "whether it is registered")
@@ -1885,9 +1942,17 @@ def _add_onionname(sub, name):
                     "name is refused with suggestions (exit 2)")
     p_set.add_argument("name", metavar="NAME")
     p_set.add_argument("--rename-admin", action="store_true",
-                       help="Rename the WordPress admin whose login is the current "
-                            "onionname to NAME (after a collision)")
+                       help="Rename the WordPress admin to NAME too (after a collision): "
+                            "the user whose login is the current onionname, else the "
+                            "install's owner; checked first, so a rename that cannot be "
+                            "done changes nothing")
     p_set.add_argument("--json", action="store_true", help="As JSON")
+    p_release = onionname_sub.add_parser(
+        "release", help="Give a name this address holds at OnionHome back (one left "
+                        "behind by a change of name); the site's current onionname is "
+                        "refused (exit 0 released, 1 not, 2 a name that cannot be)")
+    p_release.add_argument("name", metavar="NAME")
+    p_release.add_argument("--json", action="store_true", help="As JSON")
 
 
 def _run_onionname(run):
@@ -1901,9 +1966,53 @@ def _run_onionname(run):
     # The registrar signs with the served key (key_manager.extract_keys:
     # plain `docker`), so the docker environment _hub_context sets up.
     _hub_context(args.data_dir, log)
+    if args.onionname_command == "release":
+        return app_commands.onionname_release(args.name, paths, docker, log,
+                                              json_output=args.json, out=sys.stdout)
     return app_commands.onionname_set(args.name, paths, docker, os_name, log,
                                       json_output=args.json, out=sys.stdout,
                                       rename_admin=args.rename_admin)
+
+
+def _add_site(sub, name):
+    p = sub.add_parser(
+        name,
+        help="A static site at the root of the address (advanced): "
+             "publish DIR | status | rollback [ID] | remove",
+        description="Publish a folder of plain files (a static site generator's "
+                    "output) at the root of the address. WordPress keeps "
+                    "/<onionname>/, /wp-admin/ and every path the folder does "
+                    "not hold. Nothing changes until a site is published.")
+    site_sub = p.add_subparsers(dest="site_command")
+    p_publish = site_sub.add_parser(
+        "publish", help="Check DIR and put it at the root (the site before it "
+                        "is kept for `rollback`)")
+    p_publish.add_argument("folder", metavar="DIR")
+    p_publish.add_argument(
+        "--unsandboxed", action="store_true",
+        help="Let the site's scripts run on the same origin as WordPress's "
+             "admin (cookies, localStorage, same-origin requests). Only for a "
+             "site whose every script you trust")
+    p_publish.add_argument("--check", action="store_true",
+                           help="Check DIR and say what would be published; change nothing")
+    p_publish.add_argument("--json", action="store_true", help="As JSON")
+    p_status = site_sub.add_parser("status", help="What is published, and its generations")
+    p_status.add_argument("--json", action="store_true", help="As JSON")
+    p_rollback = site_sub.add_parser(
+        "rollback", help="Put an earlier generation back (default: the one before)")
+    p_rollback.add_argument("generation", metavar="ID", nargs="?", default="")
+    p_rollback.add_argument("--json", action="store_true", help="As JSON")
+    p_remove = site_sub.add_parser(
+        "remove", help="Take the static site off the root; WordPress answers there again")
+    p_remove.add_argument("--json", action="store_true", help="As JSON")
+
+
+def _run_site(run):
+    from . import static_site
+    if not run.args.site_command:
+        return run.help("site")
+    paths, log, docker, _os_name = _app_setup(run)
+    return static_site.run_site_command(run.args, paths.data_dir, docker, log)
 
 
 # ---- OnionPressCLI's commands ----
@@ -1945,7 +2054,27 @@ def _add_backup(sub, name):
         "-o", "--output", dest="output_opt", metavar="OUTPUT",
         help="Output path, for use without the positional password")
     p.add_argument("--user", help="WP admin username (default: auto-resolve)")
+    p.add_argument(
+        "--static-site", choices=("yes", "no"),
+        help="Whether a static site at the root (`onionpress site publish`) goes "
+             "into the backup. Not said: asked at a terminal, else it goes in")
     _confirm.add_arguments(p)
+
+
+def static_site_question(site):
+    """The backup's one optional part, as a question (ui_client's wording)."""
+    from .ui_client import static_site_backup_question
+    return static_site_backup_question(site)
+
+
+def ask_static_site(site) -> bool:
+    """Ask at the terminal; Enter is yes."""
+    print(f"{static_site_question(site)} [Y/n] ", end="", file=sys.stderr, flush=True)
+    try:
+        answer = sys.stdin.readline()
+    except (OSError, KeyboardInterrupt):
+        answer = ""
+    return answer.strip().lower() not in ("n", "no")
 
 
 def _run_backup(run):
@@ -1956,7 +2085,8 @@ def _run_backup(run):
     if not password:
         return _confirm.answer_error("a password is required", args.json)
     return _cli(run).cmd_backup(password, args.output_opt or args.output, args.user,
-                                check=args.check, json_output=args.json)
+                                check=args.check, json_output=args.json,
+                                static_site=args.static_site)
 
 
 def _add_restore(sub, name):
@@ -2107,7 +2237,7 @@ def _run_import_key(run):
 
     return key_import.run(args, paths=paths, docker=docker, containers=manager,
                           log=log, release=release,
-                          linux=detect_os() == OS.LINUX)
+                          os_name=detect_os().value)
 
 
 # ---- OnionHeaven ----
@@ -2537,7 +2667,7 @@ def _run_start_containers(run):
         wp_port = int(port) if port.isdigit() else 8080
     manager = _start_step_manager(paths)
     return start.start_containers(
-        manager, mac=detect_os() == OS.MACOS, wp_port=wp_port,
+        manager, os_name=detect_os().value, wp_port=wp_port,
         errors=StartErrors(args.errors_file) if args.errors_file else None,
         bin_dir=args.bin_dir or paths.bin_dir, scripts_dir=args.scripts_dir or "",
         themes_dir=args.themes_dir, plugins_dir=args.plugins_dir,
@@ -2604,7 +2734,7 @@ def _run_setup(run):
     from .handle_action import default_launcher
     args = run.args
     paths = resolve_paths(data_dir=args.data_dir)
-    mac = detect_os() == OS.MACOS
+    os_name = detect_os().value
     log = _make_log_func(paths.log_file)
     if args.email:
         # The old bash setup made it the admin's email; install_fresh_wordpress
@@ -2623,8 +2753,8 @@ def _run_setup(run):
     report = {}
     try:
         rc = setup_logic.setup_from_terminal(
-            data_dir=paths.data_dir, mac=mac,
-            launcher_bin=args.launcher or default_launcher(paths, "macos" if mac else "linux"),
+            data_dir=paths.data_dir, os_name=os_name,
+            launcher_bin=args.launcher or default_launcher(paths, os_name),
             docker=Docker(paths), manager=_start_step_manager(paths), user=args.user,
             title=args.title, from_backup=args.from_backup, ia_account=args.ia_account,
             log=log, restore=restore, language=args.language, paths=paths,
@@ -2712,7 +2842,7 @@ def _run_start_post_up(run):
     manager = _start_step_manager(paths)
     errors = StartErrors(args.errors_file) if args.errors_file else None
     try:
-        start.post_up(manager, mac=detect_os() == OS.MACOS,
+        start.post_up(manager, os_name=detect_os().value,
                       installed=args.wordpress_installed == "yes", errors=errors,
                       themes_dir=args.themes_dir, plugins_dir=args.plugins_dir,
                       scripts_dir=args.scripts_dir or "", log=manager.log_func)
@@ -2849,27 +2979,6 @@ def _run_validate_oh_address(run):
     return 0 if answer["valid"] else 1
 
 
-def _add_is_onionheaven_hub(sub, name):
-    p = sub.add_parser(
-        name,
-        help="Exit 0 when the onion address given is the OnionHeaven hub's "
-             "(onionheaven.is_onionheaven_instance, the Mac daemon's rule), "
-             "1 otherwise; the Linux launcher asks it, so "
-             "status.json's onionheaven.server_active is decided by the "
-             "node's address, never by the onionheaven container, which "
-             "every node runs (issue #345)")
-    p.add_argument("address", nargs="?", default="",
-                   help="The node's served onion address")
-
-
-def _run_is_onionheaven_hub(run):
-    # The Linux launcher's is_onionheaven_hub() (issue #345): the Mac
-    # daemon's rule, by address. No OnionPressCLI setup (every status
-    # tick, beside a live stack).
-    from .onionheaven import is_onionheaven_instance
-    return 0 if is_onionheaven_instance(run.args.address) else 1
-
-
 def _run_using_local_images(run):
     # The launchers' using_local_images(): the one copy of the rule
     # (containers.using_local_images; the start calls it in-process). Before the stack is up, so no OnionPressCLI
@@ -2999,6 +3108,11 @@ def launcher_help(os_name: str) -> str:
             "  quit          Fully shut down: daemon + containers + Colima VM + MenubarApp",
             "                (equivalent of clicking Quit in the menubar)",
         ]
+    else:
+        lines += [
+            "  quit          Fully shut down: daemon + containers + the units + the tray",
+            "                (equivalent of clicking Quit in the tray)",
+        ]
     lines += [
         "  daemon        The OnionPress daemon (status loop, probe, heartbeat, the",
         "                Settings page's requests, log captures, the extension",
@@ -3010,8 +3124,9 @@ def launcher_help(os_name: str) -> str:
         "                with its /<onionname>/ path; --copy: put it on the clipboard)",
         "  open          Open the site in a browser, logged in: open site | admin |",
         "                settings | onion (the .onion address, in Tor Browser)",
-        "  logs          Tail container logs; logs --app | --launcher | --web prints",
-        "                the end of that OnionPress log (-n N lines, -f to follow)",
+        "  logs          Tail container logs; logs --all prints the end of every",
+        "                OnionPress log as one (the one to send with a bug report);",
+        "                --app | --launcher | --web one of them (-n N lines, -f to follow)",
         "  check-reachability",
         "                Test the site through the independent onionheaven Tor",
         "                client, as the Settings page does (--json)",
@@ -3038,7 +3153,8 @@ def launcher_help(os_name: str) -> str:
     lines += [
         "  import-key    Import an existing onion service key (base32, - for stdin,",
         "                or --file <hs_ed25519_secret_key>)",
-        "  onionname     The site's onionname: onionname show | set NAME [--json]",
+        "  onionname     The site's onionname: onionname show | set NAME |",
+        "                release NAME [--json]",
         "  config        Read and change settings: config get KEY | set KEY VALUE |",
         "                unset KEY | list [--json]  (a secret: set KEY - with the",
         "                value on stdin; run 'config list --help' for the keys)",
@@ -3073,8 +3189,9 @@ def launcher_help(os_name: str) -> str:
         "(or sets ONIONPRESS_CONFIRMED); without the confirmation they refuse.",
         "",
         "Advanced / internal (used by the menubar app, the tray or scripts):",
-        ("  start-tor, launch, upload-analytics, validate-oh-address, scrub," if mac
-         else "  upload-analytics, validate-oh-address, scrub,"),
+        *(["  start-vm, start-tor, launch, upload-analytics, validate-oh-address,",
+            "  scrub,"] if mac
+          else ["  upload-analytics, validate-oh-address, scrub,"]),
         "  daemon offline (the daemon tells the hub /offline before a stop),",
         "  handle-action (the WordPress Settings page's requests),",
         "  apply-config (its saved settings),",
@@ -3391,6 +3508,7 @@ _COMMANDS = [
     ("check-docker", _add_check_docker, _run_check_docker),
     ("open", _add_open, _run_open),
     ("onionname", _add_onionname, _run_onionname),
+    ("site", _add_site, _run_site),
     ("get", _add_get, _run_get),
     ("backup", _add_backup, _run_backup),
     ("restore", _add_restore, _run_restore),
@@ -3500,7 +3618,6 @@ _COMMANDS = [
      _run_stop_containers),
     ("install-bundled-plugins", _add_bundled_plugins, _run_bundled_plugins),
     ("setup-bundled-plugins", _add_bundled_plugins, _run_bundled_plugins),
-    ("is-onionheaven-hub", _add_is_onionheaven_hub, _run_is_onionheaven_hub),
     ("validate-oh-address", _add_validate_oh_address, _run_validate_oh_address),
     ("using-local-images",
      _plain("Exit 0 when the stack points at images built on this machine "

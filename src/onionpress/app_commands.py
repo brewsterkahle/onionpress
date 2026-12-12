@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 from . import __version__
 from . import config as _config
@@ -46,7 +47,7 @@ ONIONNAME_OFF_NOTE = ("Not registered with OnionHome: onionnames are registered 
 HEALTHCHECK_LOG_MARK = "OnionPress-HealthCheck"
 
 LOG_KINDS = ("app", "launcher", "web")
-OPEN_TARGETS = ("site", "admin", "settings", "onion")
+OPEN_TARGETS = ("site", "admin", "settings", "onion", "get-tor-browser")
 
 NO_ADDRESS_MSG = "No onion address available (is OnionPress running?)"
 
@@ -267,9 +268,33 @@ def _web_log_from_container(docker, lines, follow, out):
     return 0
 
 
+def _merged_log(paths, os_name, lines, follow, out, interval=1.0):
+    """Every OnionPress log of this install as one (log_merge): the
+    daemon's, the launcher's, the menubar's or tray's, the app entry
+    script's, each line tagged with its source, in time order."""
+    from .log_merge import MergedTail
+    tail = MergedTail(paths.data_dir, os_name)
+    text = tail.initial(lines)
+    if not text and not follow:
+        print(f"No logs yet ({paths.data_dir}).", file=sys.stderr)
+        return 1
+    out.write(text)
+    if not follow:
+        return 0
+    try:
+        while True:
+            out.flush()
+            time.sleep(interval)
+            out.write(tail.poll())
+    except KeyboardInterrupt:
+        return 0
+
+
 def logs_command(paths, docker, os_name, kind, *, lines=200, follow=False, out=None):
-    """`onionpress logs --app|--launcher|--web [-n N] [-f]`."""
+    """`onionpress logs --all|--app|--launcher|--web [-n N] [-f]`."""
     out = out or sys.stdout
+    if kind == "all":
+        return _merged_log(paths, os_name, lines, follow, out)
     path = log_file_for(paths, kind, os_name)
     if path is None:
         return _web_log_from_container(docker, lines, follow, out)
@@ -283,7 +308,7 @@ def logs_command(paths, docker, os_name, kind, *, lines=200, follow=False, out=N
 
 
 # ---------------------------------------------------------------------------
-# open site | admin | settings | onion
+# open site | admin | settings | onion | get-tor-browser
 # ---------------------------------------------------------------------------
 
 def wordpress_port(docker):
@@ -315,13 +340,16 @@ def open_target(what, paths, docker):
     raise ValueError(f"open: what is {what!r}; one of {', '.join(OPEN_TARGETS)}")
 
 
-def open_command(what, paths, docker, *, json_output=False, out=None):
-    """`onionpress open site|admin|settings|onion [--json]`, logged in as
-    the owner: the browser gets launcher_ops.login_target's file:// page
-    (the token never on a command line); the onion address goes to a
-    Tor-capable browser through launcher_ops.open_onion, the one
-    implementation the menubar and the tray call (issue #527). With
-    --json the answer is one JSON object (open_onion's for `onion`)."""
+def open_command(what, paths, docker, *, json_output=False, out=None, extension_wait=0):
+    """`onionpress open site|admin|settings|onion|get-tor-browser [--json]`,
+    logged in as the owner: the browser gets launcher_ops.login_target's
+    file:// page (the token never on a command line); the onion address
+    goes to a Tor-capable browser through launcher_ops.open_onion, which
+    makes every choice of browser for the menubar and the tray (issues
+    #527, #546; *extension_wait* is its Mac extension wait);
+    `get-tor-browser` opens Tor Browser's download page, the answer to
+    `needs: tor-browser`. With --json the answer is one JSON object
+    (open_onion's for `onion`)."""
     out = out or sys.stdout
 
     def say(message):
@@ -329,10 +357,17 @@ def open_command(what, paths, docker, *, json_output=False, out=None):
 
     url = ""
     try:
-        url, prefer_tor = open_target(what, paths, docker)
-        if prefer_tor:
+        if what == "get-tor-browser":
+            url, prefer_tor = launcher_ops.TOR_BROWSER_DOWNLOAD_URL, None
+        else:
+            url, prefer_tor = open_target(what, paths, docker)
+        if prefer_tor is None:
+            # Nothing to log in to: the page itself, no token minted.
+            launcher_ops.open_in_browser(url)
+            answer = {"ok": True, "browser": "default"}
+        elif prefer_tor:
             answer = launcher_ops.open_onion(url, docker=docker, data_dir=paths.data_dir,
-                                             say=say)
+                                             say=say, extension_wait=extension_wait)
         else:
             launcher_ops.open_in_browser(launcher_ops.login_target(url, docker=docker))
             answer = {"ok": True, "browser": "default"}
@@ -471,19 +506,111 @@ def register_onionname(name, paths, docker, os_name, log, *, registrar=None,
     return OnionnameOutcome("recorded", name, [], note, "")
 
 
+RELEASE_REASONS = {
+    "not_found": "OnionHome has no such name",
+    "forbidden": "OnionHome refused: the name belongs to another address",
+    "invalid": "OnionHome refused the request",
+    "unreachable": "OnionHome did not answer; try again later",
+}
+
+
+def onionname_release(name, paths, docker, log, *, json_output=False, out=None,
+                      registrar=None):
+    """`onionpress onionname release NAME [--json]`: give a name this
+    address holds at OnionHome back (the registrar's signed release), for
+    a name left behind by a change of name. The name the config records
+    is the site's own and is refused: pick another with `onionname set`
+    first. The config is not written. A release takes a name back, so it
+    goes to the config's OnionHome whether or not OnionHeaven is on (only
+    a registration needs it on). Exit 0 released, 1 not, 2 a name that
+    cannot be released."""
+    from . import setup_logic
+    from .onionnames_registrar import (
+        DEFAULT_ONIONHOME_ADDRESS, ONIONHOME_ADDRESS_KEY, Registrar)
+    out = out or sys.stdout
+    name = (name or "").strip()
+
+    def answer(rc, error="", **fields):
+        if json_output:
+            print(json.dumps({"ok": rc == 0, "name": name, **fields,
+                              **({"error": error} if error else {})}), file=out)
+        elif error:
+            print(f"ERROR: {error}", file=sys.stderr)
+        else:
+            print(f"Released '{name}'.", file=out)
+        return rc
+
+    ok, reason = setup_logic.validate_onionname(name)
+    if not ok:
+        return answer(2, setup_logic.onionname_error_message(reason))
+    if name == onionname_of(paths.config_file):
+        return answer(2, f"'{name}' is this site's onionname. Pick another first "
+                         "(onionpress onionname set NAME), then release this one.")
+    onionhome = _config.read_value(paths.config_file, ONIONHOME_ADDRESS_KEY,
+                                   DEFAULT_ONIONHOME_ADDRESS).strip()
+    if not key_manager.is_valid_onion_address(onionhome):
+        return answer(1, "No OnionHome to ask: ONIONHOME_ADDRESS in the config is empty "
+                         "or not an onion address.")
+    address = served_address(docker, paths.data_dir)
+    if not address:
+        return answer(1, NO_ADDRESS_MSG)
+    if registrar is None:
+        registrar = Registrar(docker, log=log, onionhome_address=onionhome)
+    try:
+        result = registrar.release(name, address)
+    except Exception as e:  # the registrar reports, never raises; belt and braces
+        log(f"onionname: releasing {name!r} failed: {e}")
+        return answer(1, "The release could not be sent (see the OnionPress log).")
+    if result.ok:
+        log(f"onionname: {name!r} released (was registered for {address})")
+        return answer(0, address=address)
+    log(f"onionname: {name!r} not released: {result.status} ({result.reason})")
+    return answer(1, f"'{name}' was not released: "
+                     f"{RELEASE_REASONS.get(result.status, 'OnionHome answered with an error')}.")
+
+
 def onionname_set(name, paths, docker, os_name, log, *, json_output=False, out=None,
                   registrar=None, rename_admin=False):
     """`onionpress onionname set NAME [--rename-admin] [--json]`: the
     menubar's pick-another-name dialog (register_onionname). A name
     OnionHome says is taken is not recorded (exit 2, with its
     suggestions). With *rename_admin* (after a collision, issue #527) the
-    WordPress admin whose login is the old onionname is renamed to NAME
-    (setup_logic.rename_wp_user); a rename that failed is exit 1, the
-    name recorded all the same."""
+    WordPress admin is renamed to NAME (setup_logic.rename_wp_user: the
+    user whose login is the old onionname, else the install's owner).
+    The rename is checked before anything is registered or recorded: one
+    that cannot be done is exit 1 with nothing changed. A rename that
+    fails after that check is exit 1 too, the name recorded all the same."""
     from . import setup_logic
     out = out or sys.stdout
     old_name = onionname_of(paths.config_file)
-    outcome = register_onionname(name, paths, docker, os_name, log, registrar=registrar)
+    from . import static_site
+    wanted = (name or "").strip()
+    renaming = False
+    if static_site.hidden_by_site(wanted, paths.data_dir):
+        # The published static site answers /NAME/: the name's WordPress
+        # site would be hidden behind it. Refused before anything is asked.
+        outcome = OnionnameOutcome(
+            "invalid", wanted, [], "",
+            f"The static site published at the root has a /{wanted}/ "
+            "of its own, which would hide this name's site. Pick another name, "
+            "or publish the static site without that folder.")
+    else:
+        renaming = bool(rename_admin and old_name and old_name != wanted
+                        and setup_logic.validate_onionname(wanted)[0])
+        if renaming:
+            check = setup_logic.check_admin_rename(old_name, wanted, docker=docker, log=log)
+            if not check.ok:
+                error = (f"Nothing was changed: the WordPress admin cannot be renamed to "
+                         f"'{wanted}' ({check.error}). The onionname is still '{old_name}'.")
+                log(f"onionname: {wanted!r} not registered: the admin's rename would fail: "
+                    f"{check.error}")
+                if json_output:
+                    print(json.dumps({"ok": False, "error": error, "name": old_name,
+                                      "admin_renamed": False}), file=out)
+                else:
+                    print(f"ERROR: {error}", file=sys.stderr)
+                return 1
+        outcome = register_onionname(name, paths, docker, os_name, log, registrar=registrar)
     if outcome.status == "unsaved":
         print(f"ERROR: {outcome.error}", file=sys.stderr)
         return 2
@@ -503,17 +630,20 @@ def onionname_set(name, paths, docker, os_name, log, *, json_output=False, out=N
                 print("Suggestions: " + ", ".join(outcome.suggestions), file=out)
         return 2
 
-    renamed = None
-    if rename_admin and old_name and old_name != outcome.name:
-        renamed = setup_logic.rename_wp_user(old_name, outcome.name, docker=docker, log=log)
+    renamed, rename_error, was = None, "", ""
+    if renaming:
+        result = setup_logic.rename_wp_user(old_name, outcome.name, docker=docker, log=log)
+        renamed, was = result.ok, result.login or check.login
+        if not renamed:
+            rename_error = (f"The onionname is now '{outcome.name}', but the WordPress admin "
+                            f"{repr(was) + ' ' if was else ''}was not renamed: {result.error}")
     record = onionname_record(paths.config_file)
-    rename_error = ("" if renamed is not False else
-                    f"The WordPress admin is still '{old_name}': renaming it failed "
-                    "(see the OnionPress log)")
     if json_output:
         answer = {"ok": not rename_error, **record, "note": outcome.note}
         if renamed is not None:
             answer["admin_renamed"] = renamed
+            if was:
+                answer["admin_login_was"] = was
         if rename_error:
             answer["error"] = rename_error
         print(json.dumps(answer), file=out)

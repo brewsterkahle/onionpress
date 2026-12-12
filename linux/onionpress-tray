@@ -67,6 +67,7 @@ from gi.repository import Gtk, GLib, AyatanaAppIndicator3 as AppIndicator, Notif
 # a tray without it is a broken install, not a degraded mode.
 from onionpress import config as _op_config  # noqa: E402
 from onionpress import daemon_client  # noqa: E402
+from onionpress import log_merge  # noqa: E402
 from onionpress import redact  # noqa: E402
 from onionpress import setup_logic as _setup_logic  # noqa: E402  (names and titles only)
 from onionpress import ui_client  # noqa: E402
@@ -219,6 +220,7 @@ class Status:
         self.containers = {}
         self.wp_port = 8080
         self.raw = {}
+        self.host_cloudflared_notice = None
         self._doc = None
         self._daemon_seen = False
         self._mtime = 0.0
@@ -238,17 +240,19 @@ class Status:
             self._doc = daemon_client.read_state(DATA_DIR) if mtime else None
 
         old = (self.view, self.wp_installed, self.onboarded,
-               self.onion_address, self.serving_from_wayback)
+               self.onion_address, self.serving_from_wayback, self.host_cloudflared_notice)
         now = time.time()
         self.view = ui_client.status_view(self._doc, now, daemon_seen=self._daemon_seen)
         self.state = self.view.category
         if daemon_client.state_is_fresh(self._doc, now):
             self._daemon_seen = True
+            # The daemon's host check (onionpress.host_cloudflared, #547).
+            self.host_cloudflared_notice = ui_client.host_cloudflared_notice(self._doc, "linux")
             data = self._doc.get("status")
             if isinstance(data, dict):
                 self._take(data)
         new = (self.view, self.wp_installed, self.onboarded,
-               self.onion_address, self.serving_from_wayback)
+               self.onion_address, self.serving_from_wayback, self.host_cloudflared_notice)
 
         if old != new:
             try:
@@ -437,7 +441,10 @@ def show_recovery_dialog(parent=None):
 
 
 def show_log_viewer(parent=None):
-    log_file = os.path.expanduser("~/.onionpress/onionpress.log")
+    # Every OnionPress log as one (log_merge: the daemon's, the launcher's
+    # onionpress.log, this tray's), each line tagged with its source, in
+    # time order: the menubar's View Logs.
+    tail = log_merge.MergedTail(DATA_DIR, "linux")
     dlg = Gtk.Dialog(
         title="OnionPress logs",
         parent=parent, flags=0,
@@ -460,18 +467,9 @@ def show_log_viewer(parent=None):
     scrolled.add(text_view)
     box.pack_start(scrolled, True, True, 0)
 
-    # Initial load: last 5000 lines. Track byte position so the poller
-    # can append new content incrementally.
-    last_pos = 0
-    try:
-        with open(log_file) as f:
-            f.seek(0, os.SEEK_END)
-            last_pos = f.tell()
-            f.seek(0)
-            lines = f.readlines()[-5000:]
-            buf.set_text("".join(lines))
-    except OSError:
-        buf.set_text(f"(log file {log_file} not found)")
+    # Initial load: the last 5000 lines; the poller appends what the
+    # logs gain.
+    buf.set_text(tail.initial(5000) or f"(no logs yet in {DATA_DIR})")
 
     vadj = scrolled.get_vadjustment()
 
@@ -493,33 +491,19 @@ def show_log_viewer(parent=None):
     GLib.idle_add(scroll_to_end)
 
     def poll() -> bool:
-        nonlocal last_pos
         try:
-            with open(log_file) as f:
-                f.seek(0, os.SEEK_END)
-                end = f.tell()
-                if end < last_pos:
-                    # Log rotated/truncated — reload tail.
-                    f.seek(0)
-                    lines = f.readlines()[-5000:]
-                    buf.set_text("".join(lines))
-                    last_pos = end
-                    GLib.idle_add(scroll_to_end)
-                elif end > last_pos:
-                    # Sticky-tail: snapshot whether we *were* at the
-                    # bottom before mutating the buffer; only re-scroll
-                    # if so. Once the user scrolls up, we stop following
-                    # until they scroll back to the bottom themselves.
-                    follow = is_at_bottom()
-                    f.seek(last_pos)
-                    new = f.read()
-                    last_pos = end
-                    if new:
-                        buf.insert(buf.get_end_iter(), new)
-                        if follow:
-                            GLib.idle_add(scroll_to_end)
+            new = tail.poll()
         except OSError:
-            pass
+            new = ""
+        if new:
+            # Sticky-tail: snapshot whether we *were* at the bottom
+            # before mutating the buffer; only re-scroll if so. Once the
+            # user scrolls up, we stop following until they scroll back
+            # to the bottom themselves.
+            follow = is_at_bottom()
+            buf.insert(buf.get_end_iter(), new)
+            if follow:
+                GLib.idle_add(scroll_to_end)
         return True  # keep polling
 
     timer_id = GLib.timeout_add(500, poll)
@@ -796,6 +780,27 @@ class _GtkBackupUI(ui_client.BackupUI):
                 dlg.destroy()
                 return None, password
             # Empty password: keep the dialog open.
+
+    def ask_static_site(self, facts):
+        return _on_main_thread(lambda: self._ask_static_site(facts))
+
+    def _ask_static_site(self, facts):
+        dlg = Gtk.MessageDialog(
+            parent=self.parent, flags=0,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.NONE,
+            text="Include the static site?",
+        )
+        dlg.format_secondary_text(
+            ui_client.static_site_backup_question(facts) + "\n\n"
+            + ui_client.STATIC_SITE_BACKUP_DETAIL)
+        dlg.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("_Leave Out", Gtk.ResponseType.NO)
+        dlg.add_button("_Include", Gtk.ResponseType.YES)
+        dlg.set_default_response(Gtk.ResponseType.YES)
+        response = _run_dialog(dlg)
+        dlg.destroy()
+        return {Gtk.ResponseType.YES: True, Gtk.ResponseType.NO: False}.get(response)
 
     def choose_output(self, facts):
         # The file the check named (the CLI's backup_filename: address and
@@ -1351,6 +1356,7 @@ class OnionPressTray:
         self._update_status_line()
 
         self._announced_starting = False
+        self._host_cloudflared_warned = False
         self._announced_online = False
         self._setup_shown = False
 
@@ -1406,7 +1412,20 @@ class OnionPressTray:
         self._update_icon()
         self._update_status_line()
         self._maybe_announce()
+        self._maybe_warn_host_cloudflared()
         self._maybe_show_setup()
+
+    def _maybe_warn_host_cloudflared(self):
+        """A cloudflared on the host serving the same tunnel (the daemon's
+        state says so): a notification, once while it lasts."""
+        notice = self.status.host_cloudflared_notice
+        if notice and not self._host_cloudflared_warned:
+            self._host_cloudflared_warned = True
+            log("host cloudflared detected (the daemon's state)")
+            self.notifier.notify("host-cloudflared", notice.title, notice.body,
+                                 urgency="critical")
+        elif not notice:
+            self._host_cloudflared_warned = False
 
     def _update_icon(self):
         view = self.status.view
@@ -1595,8 +1614,8 @@ class OnionPressTray:
         Launcher.run_async("open", "site")
 
     def _on_open_onion(self, *_):
-        """`onionpress open onion --json` (the one implementation, issue
-        #527): Tor Browser cold-launched with the
+        """`onionpress open onion --json` (it makes every choice, issues
+        #527, #546): Tor Browser cold-launched with the
         site as a tab once it is up; the token-bearing URL to paste when
         Tor Browser runs already (it takes no new tab); the default
         browser without torbrowser-launcher."""
@@ -1611,7 +1630,7 @@ class OnionPressTray:
         self._tor_launch_in_progress = True
 
         def on_line(line):
-            if "Tor Browser is starting" in line:
+            if ui_client.TOR_BROWSER_STARTING in line:
                 GLib.idle_add(lambda: self.notifier.notify(
                     "tor-launching", "Tor Browser is starting",
                     "Once it connects to Tor, your site will load automatically.") and False)
@@ -1782,9 +1801,8 @@ class OnionPressTray:
             return
 
         # Tear the UI down NOW, before launching the background stop.
-        # The Launcher.run / systemctl-stop chain can take up to ~30s
-        # (longer if the launcher binary is missing post-uninstall and
-        # systemctl waits for a non-existent unit), and Gtk.main_quit
+        # The launcher's quit can take a while (the hub's /offline, the
+        # containers, the units), and Gtk.main_quit
         # alone only unwinds one nested loop — any open About / Setup /
         # Backup / Log dialog would keep its own dlg.run() loop alive
         # and the tray icon would linger via the AppIndicator's D-Bus
@@ -1802,17 +1820,12 @@ class OnionPressTray:
                 log(f"destroying window on quit: {e}")
 
         def _run():
+            # The launcher's `quit` (the Mac's verb, issue #547): the
+            # daemon, the site and its unit; this tray quits itself.
             try:
-                Launcher.run("stop", capture=True, timeout=120)
+                Launcher.run("quit", "--leave-tray", capture=True, timeout=240)
             except Exception as e:
-                log(f"stop on quit: {e}")
-            try:
-                subprocess.run(
-                    ["systemctl", "--user", "stop", "onionpress"],
-                    capture_output=True, text=True, timeout=30,
-                )
-            except Exception as e:
-                log(f"systemctl stop on quit: {e}")
+                log(f"quit: {e}")
             # os._exit (not Gtk.main_quit) — guarantees the process
             # terminates and the StatusNotifierItem D-Bus name drops
             # even if some other main loop is still on the stack.

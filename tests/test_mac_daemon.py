@@ -220,6 +220,9 @@ class FakeHealth:
     def check_internet_connectivity(self):
         return self.internet
 
+    def network_reachable(self):
+        return self.internet
+
     def check_vm_wedge(self):
         return None
 
@@ -282,12 +285,22 @@ class _DaemonCase(unittest.TestCase):
         self.d._hub_loops = lambda: None
         self.d._resync_ports = lambda: None
         self.d.run_launcher = self._run_launcher
+        # No real CLI subprocess either: a pass's archive.org-keys thread
+        # ran `onionpress --data-dir <this dir> ensure-archive-s3-keys`,
+        # whose port resolution removed the .previous-port-offset a later
+        # _shutdown had written (seen on the macOS runner, PR #565).
+        self.cli_calls = []
+        self.d.run_cli = self._run_cli
         self.d._settings_page_thread_sync = True
 
     def _run_launcher(self, args, timeout=60, env=None):
         self.launcher_calls.append(list(args))
         rc, out = self.launcher_answers.get(args[0], (0, ""))
         return rc, out
+
+    def _run_cli(self, args, timeout=60):
+        self.cli_calls.append(list(args))
+        return 0, ""
 
     def state(self):
         return op_daemon.read_state(self.dir)
@@ -301,9 +314,57 @@ class _DaemonCase(unittest.TestCase):
             time.sleep(0.02)
 
 
+class TestSetupCompleteNeedsAnInstalledWordPress(_DaemonCase):
+    """The start brings Tor up before setup, so a ready site can be one
+    nobody has set up. The daemon's `.setup_complete` is for an installed
+    WordPress only: with the marker the menubar shows no setup window
+    again (found live: a first run whose setup window timed out was left
+    marked complete, and Tor Browser opened on the refused installer)."""
+
+    def _marker(self):
+        return os.path.join(self.dir, ".setup_complete")
+
+    def test_not_written_while_wordpress_is_not_installed(self):
+        self.docker.answers["wp core is-installed"] = (1, "")
+        self.tick()
+        self.assertTrue(self.state()["is_ready"])
+        self.assertFalse(os.path.exists(self._marker()))
+        self.tick()
+        self.assertFalse(os.path.exists(self._marker()))
+
+    def test_written_on_the_ready_pass_that_finds_it_installed(self):
+        self.docker.answers["wp core is-installed"] = (1, "")
+        self.tick()
+        self.assertFalse(os.path.exists(self._marker()))
+        # Setup ran: the site was ready all along, no new transition.
+        self.docker.answers["wp core is-installed"] = (0, "")
+        self.tick()
+        self.tick()
+        self.assertTrue(self.state()["is_ready"])
+        self.assertTrue(os.path.exists(self._marker()))
+
+    def test_an_unknown_answer_writes_nothing(self):
+        self.d._wp_installed = None
+        self.d.check_wp_installed = lambda: None
+        self.d._mark_setup_complete_once_installed()
+        self.assertFalse(os.path.exists(self._marker()))
+        self.d.check_wp_installed = lambda: True
+        self.d._mark_setup_complete_once_installed()
+        self.assertTrue(os.path.exists(self._marker()))
+
+    def test_the_one_writer_in_the_daemon(self):
+        src = _read("src/onionpress/daemon.py")
+        self.assertEqual(src.count('self._marker(".setup_complete")'), 1)
+        body = src[src.index("def _mark_setup_complete_once_installed"):]
+        body = body[:body.index("\n    def ", 10)]
+        self.assertIn('self._marker(".setup_complete")', body)
+        self.assertIn("if installed is not True:", body)
+
+
 class TestStatusPass(_DaemonCase):
 
     def test_a_running_ready_stack_lands_in_the_state_file(self):
+        self.docker.answers["wp core is-installed"] = ""       # an installed site
         self.tick()
         s = self.state()
         self.assertEqual(s["pid"], os.getpid())
@@ -420,6 +481,19 @@ class TestStatusPass(_DaemonCase):
         self.assertIsNotNone(s["yellow_since"])
         self.assertEqual(s["probe"]["code"], "000:rc=28")
         self.assertIsNotNone(self.d._recovery.trigger.failing_since)
+
+    def test_time_offline_does_not_count_towards_stuck(self):
+        """#139: after a long outage the daemon read "stuck" (Slow to
+        connect) as soon as the network came back."""
+        self.tick()
+        self.health.internet = False
+        self.tick()
+        self.assertEqual(self.state()["display_state"], "offline")
+        self.d._yellow_since -= 3600
+        self.health.internet = True
+        self.health.external = (False, "000:rc=28")
+        self.tick()
+        self.assertEqual(self.state()["display_state"], "starting")
 
     def test_the_daemon_runs_the_shared_recovery_step(self):
         """Issue #480: one #266 driver. The daemon's trigger is a
@@ -699,6 +773,7 @@ class TestCliOnlySubcommands(_DaemonCase):
 
     def setUp(self):
         super().setUp()
+        del self.d.run_cli  # the real one, its subprocess.run mocked per test
         self.logged = []
         self.d._log_func = self.logged.append
 
@@ -846,7 +921,87 @@ class TestLaunchdAgent(unittest.TestCase):
                 mock.patch.object(op_daemon_client, "_gui_domain", lambda: "gui/501"):
             ok = op_daemon.start_agent(self.launcher, self.dir, self.lines.append, self.plist)
         self.assertTrue(ok)
-        self.assertEqual(calls, [["kickstart", "gui/501/org.onionpress.daemon"]])
+        # (launchd's `print` is asked which program it holds: none named here)
+        self.assertEqual([c for c in calls if c[0] != "print"],
+                         [["kickstart", "gui/501/org.onionpress.daemon"]])
+
+    def _launchd(self, program, calls, bootstrap_rc=0):
+        """A launchd holding the agent loaded, not running, for *program*
+        ('' : its print names none); bootout unloads it, bootstrap loads
+        and runs it."""
+        held = {"loaded": True, "pid": None, "program": program}
+
+        def launchctl(args, timeout=20):
+            calls.append(args)
+            if args[0] == "print":
+                if not held["loaded"]:
+                    return subprocess.CompletedProcess(args, 113, "", "Could not find service")
+                out = "gui/501/org.onionpress.daemon = {\n\tstate = spawn scheduled\n"
+                if held["program"]:
+                    out += f"\tprogram = {held['program']}\n"
+                if held["pid"]:
+                    out += f"\tpid = {held['pid']}\n"
+                return subprocess.CompletedProcess(args, 0, out + "}\n", "")
+            if args[0] == "bootout":
+                held["loaded"] = False
+            elif args[0] == "bootstrap":
+                if bootstrap_rc:
+                    return subprocess.CompletedProcess(args, bootstrap_rc, "", "Bootstrap failed: 5")
+                held.update(loaded=True, pid=4242, program=self.launcher)
+            elif args[0] == "kickstart":
+                held["pid"] = 7
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return launchctl
+
+    def _start(self, launchctl):
+        with mock.patch.object(op_daemon_client, "_launchctl", launchctl), \
+                mock.patch.object(op_daemon_client, "_gui_domain", lambda: "gui/501"), \
+                mock.patch.object(op_daemon_client.time, "sleep", lambda s: None):
+            return op_daemon.start_agent(self.launcher, self.dir, self.lines.append, self.plist)
+
+    def test_a_job_loaded_for_another_bundle_is_loaded_again(self):
+        """launchd reads a plist only at bootstrap: an agent it loaded at
+        login from a bundle since deleted keeps that program, and a
+        kickstart of it never starts (found live: every `daemon start`
+        timed out for 20 minutes beside a correct plist on disk)."""
+        calls = []
+        ok = self._start(self._launchd("/Applications/OnionPress.app/Contents/MacOS/onionpress", calls))
+        self.assertTrue(ok)
+        verbs = [c for c in calls if c[0] != "print"]
+        self.assertEqual(verbs, [["bootout", "gui/501/org.onionpress.daemon"],
+                                 ["bootstrap", "gui/501", self.plist]])
+        self.assertTrue(any("another bundle" in line and "/Applications/OnionPress.app" in line
+                            for line in self.lines), self.lines)
+
+    def test_a_job_loaded_for_this_bundle_is_kickstarted(self):
+        for program in (self.launcher, ""):
+            with self.subTest(program=program):
+                calls = []
+                self.assertTrue(self._start(self._launchd(program, calls)))
+                self.assertEqual([c for c in calls if c[0] != "print"],
+                                 [["kickstart", "gui/501/org.onionpress.daemon"]])
+
+    def test_a_link_to_this_bundle_is_this_bundle(self):
+        link = os.path.join(self.dir, "linked-launcher")
+        os.symlink(self.launcher, link)
+        calls = []
+        self.assertTrue(self._start(self._launchd(link, calls)))
+        self.assertEqual([c for c in calls if c[0] != "print"],
+                         [["kickstart", "gui/501/org.onionpress.daemon"]])
+
+    def test_a_refused_reload_is_reported(self):
+        calls = []
+        ok = self._start(self._launchd("/gone/onionpress", calls, bootstrap_rc=5))
+        self.assertFalse(ok)
+        self.assertTrue(any("launchctl failed (rc 5)" in line for line in self.lines), self.lines)
+
+    def test_loaded_program(self):
+        calls = []
+        with mock.patch.object(op_daemon_client, "_launchctl", self._launchd("/a b/onionpress", calls)), \
+                mock.patch.object(op_daemon_client, "_gui_domain", lambda: "gui/501"):
+            self.assertEqual(op_daemon_client.agent_loaded_program(self.dir), "/a b/onionpress")
+            op_daemon_client._launchctl(["bootout", "x"])
+            self.assertEqual(op_daemon_client.agent_loaded_program(self.dir), "")
 
     def test_stop_boots_out_and_marks_a_quit(self):
         calls = []
@@ -926,6 +1081,192 @@ class TestLaunchdAgent(unittest.TestCase):
         self.assertTrue(run.call_args.kwargs["json_output"])
         self.assertTrue(run.call_args.kwargs["launcher_script"])
 
+
+
+class TestNoGuiSession(unittest.TestCase):
+    """Issue #233: over SSH with no GUI login launchd's gui domain refuses
+    the agent; `daemon start` runs the daemon without launchd, one per
+    data dir (the serve lock), and `daemon status` / `daemon stop` know
+    it. No real launchctl: a refused bootstrap is simulated."""
+
+    REFUSED = "Bootstrap failed: 125: Domain does not support specified action"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="op-daemon-nogui-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        for name, value in (("_on_linux", False), ("default_data_dir", self.dir),
+                            ("_gui_domain", "gui/501")):
+            patcher = mock.patch.object(op_daemon_client, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.plist = os.path.join(self.dir, "org.onionpress.daemon.plist")
+        self.launcher = os.path.join(self.dir, "onionpress")
+        with open(self.launcher, "w") as f:
+            f.write("#!/bin/sh\n")
+        self.lines = []
+        self.calls = []
+
+    def launchctl(self, args, timeout=20):
+        self.calls.append(args)
+        if args[0] == "bootstrap":
+            return subprocess.CompletedProcess(args, 125, "", self.REFUSED)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def hold_lock(self):
+        fd = op_daemon.acquire_daemon_lock(self.dir)
+        self.assertIsNotNone(fd)
+        self.addCleanup(os.close, fd)
+        return fd
+
+    def test_the_lock_is_one_holder_per_data_dir(self):
+        self.assertFalse(op_daemon.daemon_lock_held(self.dir))
+        fd = op_daemon.acquire_daemon_lock(self.dir)
+        self.assertTrue(op_daemon.daemon_lock_held(self.dir))
+        self.assertIsNone(op_daemon.acquire_daemon_lock(self.dir))
+        self.assertEqual(os.stat(op_daemon_client.lock_path(self.dir)).st_mode & 0o777, 0o600)
+        os.close(fd)
+        self.assertFalse(op_daemon.daemon_lock_held(self.dir))
+
+    def test_a_refused_bootstrap_starts_the_daemon_without_launchd(self):
+        started = {}
+
+        def popen(argv, **kw):
+            started.update(kw, argv=argv)
+            self.hold_lock()            # the daemon takes its lock
+            return mock.Mock(pid=4242, poll=mock.Mock(return_value=None))
+        with mock.patch.object(op_daemon_client, "_launchctl", self.launchctl), \
+                mock.patch.object(op_daemon_client, "agent_loaded_pid", lambda *a: (False, None)), \
+                mock.patch.object(op_daemon_client.subprocess, "Popen", popen), \
+                mock.patch.dict(os.environ, {"SSH_CONNECTION": "10.0.0.1 22 10.0.0.2 22",
+                                             "DOCKER_HOST": "unix:///x",
+                                             "ONIONPRESS_PORT_OFFSET": "20000",
+                                             "PATH": "/usr/bin:/bin"}):
+            ok = op_daemon.start_agent(self.launcher, self.dir, self.lines.append, self.plist,
+                                       port_offset="10000")
+        self.assertTrue(ok)
+        self.assertEqual(self.calls, [["bootstrap", "gui/501", self.plist]])
+        # What the plist runs, where it logs, in a session of its own
+        self.assertEqual(started["argv"], [self.launcher, "daemon"])
+        self.assertTrue(started["start_new_session"])
+        self.assertIs(started["stdin"], subprocess.DEVNULL)
+        self.assertEqual(started["stdout"].name,
+                         os.path.join(self.dir, "logs", "daemon-stdout.log"))
+        self.assertEqual(started["stderr"].name,
+                         os.path.join(self.dir, "logs", "daemon-stderr.log"))
+        env = started["env"]
+        self.assertEqual(env["ONIONPRESS_DAEMON_DETACHED"], "1")
+        self.assertNotIn("ONIONPRESS_DAEMON_LAUNCHD", env)
+        self.assertEqual(env["ONIONPRESS_PORT_OFFSET"], "10000")    # the plist's, not the shell's
+        self.assertEqual(env["HOME"], os.path.expanduser("~"))
+        self.assertEqual(env["PATH"], "/usr/bin:/bin")
+        self.assertNotIn("SSH_CONNECTION", env)
+        self.assertNotIn("DOCKER_HOST", env)
+        self.assertTrue(any("without launchd" in line for line in self.lines), self.lines)
+        # The plist is still written: a later GUI login's agent loads it
+        self.assertTrue(os.path.exists(self.plist))
+
+    def test_a_detached_daemon_that_exits_is_a_failed_start(self):
+        proc = mock.Mock(pid=4242, poll=mock.Mock(return_value=1))
+        with mock.patch.object(op_daemon_client, "_launchctl", self.launchctl), \
+                mock.patch.object(op_daemon_client, "agent_loaded_pid", lambda *a: (False, None)), \
+                mock.patch.object(op_daemon_client.subprocess, "Popen", return_value=proc):
+            ok = op_daemon.start_agent(self.launcher, self.dir, self.lines.append, self.plist)
+        self.assertFalse(ok)
+        self.assertTrue(any("exited (rc 1" in line for line in self.lines), self.lines)
+
+    def test_a_held_lock_is_a_running_daemon(self):
+        self.hold_lock()
+        with mock.patch.object(op_daemon_client, "_launchctl", self.launchctl), \
+                mock.patch.object(op_daemon_client, "agent_loaded_pid", lambda *a: (True, None)), \
+                mock.patch.object(op_daemon_client.subprocess, "Popen") as popen:
+            ok = op_daemon.start_agent(self.launcher, self.dir, self.lines.append, self.plist)
+        self.assertTrue(ok)
+        self.assertEqual(self.calls, [])         # no kickstart into a lock-held exit
+        popen.assert_not_called()
+
+    def test_a_real_detached_start_outlives_its_session(self):
+        # A stand-in launcher that does what `daemon serve` does first:
+        # take the lock, write the pid, then wait to be stopped.
+        script = (f"#!{sys.executable}\n"
+                  "import fcntl, json, os, time\n"
+                  f"d = {self.dir!r}\n"
+                  "fd = os.open(os.path.join(d, 'daemon.lock'), os.O_RDWR | os.O_CREAT, 0o600)\n"
+                  "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+                  "open(os.path.join(d, 'daemon.pid'), 'w').write(str(os.getpid()))\n"
+                  "json.dump(dict(os.environ), open(os.path.join(d, 'env.json'), 'w'))\n"
+                  "time.sleep(60)\n")
+        with open(self.launcher, "w") as f:
+            f.write(script)
+        os.chmod(self.launcher, 0o700)
+        with mock.patch.object(op_daemon_client, "_launchctl", self.launchctl), \
+                mock.patch.object(op_daemon_client, "agent_loaded_pid", lambda *a: (False, None)):
+            ok = op_daemon.start_agent(self.launcher, self.dir, self.lines.append, self.plist)
+        pid = op_daemon.daemon_pid(self.dir)
+        if pid:
+            self.addCleanup(lambda: op_daemon_client.pid_alive(pid) and os.kill(pid, 9))
+        self.assertTrue(ok, self.lines)
+        self.assertTrue(pid)
+        self.assertNotEqual(os.getsid(pid), os.getsid(0))
+        # Here the daemon is this test's child (a CLI's exits, and launchd
+        # reaps it): reap it, or a zombie would read as alive.
+        threading.Thread(target=os.waitpid, args=(pid, 0), daemon=True).start()
+        with open(os.path.join(self.dir, "env.json")) as f:
+            self.assertEqual(json.load(f)["ONIONPRESS_DAEMON_DETACHED"], "1")
+        # status and stop know it; the agent is not loaded (no GUI session)
+        with mock.patch.object(op_daemon_client, "agent_loaded_pid", lambda *a: (False, None)):
+            doc = op_daemon.agent_status(self.dir)
+            self.assertEqual(doc["pid"], pid)
+            self.assertTrue(doc["without_launchd"])
+            self.assertTrue(op_daemon.stop_agent(self.dir, self.lines.append, self.plist,
+                                                 wait=10, offline=False))
+        self.assertFalse(op_daemon.daemon_lock_held(self.dir))
+
+    def test_serve_exits_0_while_another_daemon_holds_the_lock(self):
+        paths = resolve_paths(data_dir=self.dir, app_bundle="")
+        self.hold_lock()
+        with mock.patch.object(op_daemon, "detect_os", return_value=OS.MACOS), \
+                mock.patch.object(op_daemon, "Daemon") as daemon:
+            rc = op_daemon.run_daemon_command("serve", paths, self.lines.append)
+        self.assertEqual(rc, 0)         # launchd's KeepAlive leaves an exit 0 down
+        daemon.assert_not_called()      # no log opened by a second daemon
+        self.assertTrue(any("not starting a second" in line for line in self.lines))
+
+    def test_serve_holds_the_lock_while_it_runs(self):
+        paths = resolve_paths(data_dir=self.dir, app_bundle="")
+        held = []
+        for os_name, want in ((OS.MACOS, True), (OS.LINUX, False)):
+            with self.subTest(os_name=os_name), \
+                    mock.patch.object(op_daemon, "detect_os", return_value=os_name), \
+                    mock.patch.object(op_daemon, "Daemon") as daemon:
+                daemon.return_value.run.side_effect = \
+                    lambda: held.append(op_daemon.daemon_lock_held(self.dir))
+                self.assertEqual(op_daemon.run_daemon_command("serve", paths, self.lines.append), 0)
+                self.assertEqual(held[-1], want)     # Linux's systemd unit: no lock
+                self.assertFalse(op_daemon.daemon_lock_held(self.dir))
+
+    def test_stop_terms_a_daemon_launchd_does_not_run(self):
+        # A GUI login loaded the agent (whose own start found the lock and
+        # exited); the daemon is the one started without launchd.
+        with open(op_daemon.pid_path(self.dir), "w") as f:
+            f.write(str(os.getpid()))
+        with mock.patch.object(op_daemon_client, "_launchctl", self.launchctl), \
+                mock.patch.object(op_daemon_client, "agent_loaded_pid", lambda *a: (True, None)), \
+                mock.patch.object(op_daemon_client.os, "kill") as kill:
+            op_daemon.stop_agent(self.dir, self.lines.append, self.plist, wait=0.1, offline=False)
+        self.assertEqual(self.calls, [["bootout", "gui/501/org.onionpress.daemon"]])
+        kill.assert_any_call(os.getpid(), op_daemon.signal.SIGTERM)
+
+    def test_status_says_without_launchd(self):
+        paths = resolve_paths(data_dir=self.dir, app_bundle="")
+        with open(op_daemon.pid_path(self.dir), "w") as f:
+            f.write(str(os.getpid()))
+        out = io.StringIO()
+        with mock.patch.object(op_daemon_client, "agent_loaded_pid", lambda *a: (False, None)):
+            self.assertTrue(op_daemon.agent_status(self.dir)["without_launchd"])
+            op_daemon.run_daemon_command("status", paths, self.lines.append, out=out)
+        self.assertIn(f"running without launchd (pid {os.getpid()}", out.getvalue())
+        with mock.patch.object(op_daemon_client, "agent_loaded_pid", lambda *a: (True, 77)):
+            self.assertFalse(op_daemon.agent_status(self.dir)["without_launchd"])
 
 
 class TestLabelPerDataDir(unittest.TestCase):
@@ -1129,8 +1470,8 @@ class TestMenubarIsAView(unittest.TestCase):
         tree = ast.parse(_read("src/onionpress/daemon_client.py"))
         self.assertFalse([n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)])
         imported = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-        self.assertEqual(imported, {"hashlib", "json", "os", "plistlib", "pwd", "signal",
-                                    "subprocess", "time"})
+        self.assertEqual(imported, {"fcntl", "hashlib", "json", "os", "plistlib", "pwd",
+                                    "signal", "subprocess", "time"})
 
     def test_daemon_reexports_the_client(self):
         from onionpress import daemon_client
@@ -1207,7 +1548,9 @@ class TestMenubarIsAView(unittest.TestCase):
     def test_menubar_log_is_its_own(self):
         self.assertIn('RotatingLog(\n            self.logs_dir, "menubar"', self.src)
         self.assertNotIn('_rotating("onionpress")', self.src)
-        self.assertIn('current_log_path(self.logs_dir, "onionpress")', self.methods["view_logs"])
+        # View Logs is one window of every log, read only (log_merge).
+        self.assertIn('MergedTail(self.app_support, "macos")', self.methods["view_logs"])
+        self.assertNotIn("show_for_file", self.methods["view_logs"])
 
 
 class TestLauncherWiring(unittest.TestCase):

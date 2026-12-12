@@ -417,7 +417,9 @@ class TestQuestionText(unittest.TestCase):
 
 class _BackupUI(ui_client.BackupUI):
 
-    def __init__(self, creds=(("admin", PASSWORD),), output=ZIP, stop_on_problem=False):
+    def __init__(self, creds=(("admin", PASSWORD),), output=ZIP, stop_on_problem=False,
+                 static_site=True):
+        self.static_site = static_site
         self.creds = list(creds)
         self.output = output
         self.stop_on_problem = stop_on_problem
@@ -435,6 +437,10 @@ class _BackupUI(ui_client.BackupUI):
         self.shown.append(("choose_output", facts.get("filename")))
         return self.output
 
+    def ask_static_site(self, facts):
+        self.shown.append(("ask_static_site", facts.get("files")))
+        return self.static_site
+
 
 class TestPlanBackup(_Base):
 
@@ -451,6 +457,56 @@ class TestPlanBackup(_Base):
         self.assertEqual(env[BACKUP_PASSWORD_ENV], PASSWORD)
         self.assertEqual(stdin, subprocess.DEVNULL)
         self._no_secret_anywhere()
+
+    def _with_static_site(self):
+        rc, ans = self.stub.backup_check
+        self.stub.backup_check = (rc, {**ans, "static_site": {
+            "files": 12, "bytes": 3 * 1024 * 1024, "sandboxed": True}})
+
+    def test_no_static_site_no_question(self):
+        ui = _BackupUI()
+        plan = ui_client.plan_backup(self.launcher, ui, default_user="admin")
+        self.assertNotIn("ask_static_site", [name for name, _ in ui.shown])
+        self.assertNotIn("--static-site", plan.args)
+
+    def test_a_static_site_is_asked_about_before_the_file(self):
+        self._with_static_site()
+        for answer, said in ((True, "yes"), (False, "no")):
+            ui = _BackupUI(static_site=answer)
+            plan = ui_client.plan_backup(self.launcher, ui, default_user="admin")
+            self.assertEqual([name for name, _ in ui.shown],
+                             ["ask_credentials", "ask_static_site", "choose_output"])
+            self.assertEqual(plan.args, ["backup", "--json", "-o", ZIP, "--user", "admin",
+                                         "--static-site", said])
+
+    def test_cancel_at_the_static_site_question_is_no_backup(self):
+        self._with_static_site()
+        ui = _BackupUI(static_site=None)
+        self.assertIsNone(ui_client.plan_backup(self.launcher, ui, default_user="admin"))
+        self.assertNotIn("choose_output", [name for name, _ in ui.shown])
+
+    def test_the_static_site_question_has_one_wording(self):
+        text = ui_client.static_site_backup_question({"files": 1200, "bytes": 5 * 1024 * 1024})
+        self.assertIn("(1,200 files, 5.0 MB)", text)
+        self.assertTrue(text.endswith("Put a copy of it in the backup as well?"))
+        # A site this install's record does not know: no numbers, no crash.
+        self.assertNotIn("(", ui_client.static_site_backup_question({"files": None,
+                                                                    "bytes": None}))
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for path in (os.path.join(repo, "src", "menubar.py"),
+                     os.path.join(repo, "linux", "onionpress-tray")):
+            with open(path, encoding="utf-8") as f:
+                source = f.read()
+            self.assertIn("def ask_static_site(self, facts)", source, path)
+            self.assertIn("ui_client.static_site_backup_question(facts)", source, path)
+            self.assertNotIn("Put a copy of it", source, path)
+
+    def test_the_done_message_says_whether_it_is_in(self):
+        self.assertIn("The static site is in the backup.",
+                      ui_client.backup_done_message({"output": ZIP, "static_site": "included"}))
+        self.assertIn("The static site is not in the backup.",
+                      ui_client.backup_done_message({"output": ZIP, "static_site": "left-out"}))
+        self.assertNotIn("static site", ui_client.backup_done_message({"output": ZIP}))
 
     def test_no_username_means_the_clis_owner_and_no_chooser_means_its_file(self):
         """The Linux tray: the password alone, the file the check named."""
@@ -898,6 +954,60 @@ def _launcher_argv_calls(rel, launcher_names):
     return found
 
 
+class TestReadySteps(unittest.TestCase):
+    """ui_client.ready_steps_due: a UI's ready steps (the setup window's
+    completion, the first run's browser) run for a ready site, once, and
+    never for a WordPress that is not installed."""
+
+    def test_the_pass_that_turns_ready(self):
+        self.assertEqual(ui_client.ready_steps_due(True, False, False, True), (True, False))
+        self.assertEqual(ui_client.ready_steps_due(True, False, False, None), (True, False))
+
+    def test_once(self):
+        self.assertEqual(ui_client.ready_steps_due(True, True, False, True), (False, False))
+        self.assertEqual(ui_client.ready_steps_due(True, True, False, False), (False, False))
+
+    def test_not_ready(self):
+        for wp in (True, False, None):
+            self.assertEqual(ui_client.ready_steps_due(False, True, True, wp), (False, False))
+
+    def test_an_uninstalled_wordpress_waits_for_its_install(self):
+        run, waiting = ui_client.ready_steps_due(True, False, False, False)
+        self.assertEqual((run, waiting), (False, True))
+        # Still not installed on the next passes: still waiting.
+        self.assertEqual(ui_client.ready_steps_due(True, True, waiting, False), (False, True))
+        # Setup ran: the steps run on that pass, then never again.
+        self.assertEqual(ui_client.ready_steps_due(True, True, waiting, True), (True, False))
+        self.assertEqual(ui_client.ready_steps_due(True, True, False, True), (False, False))
+
+    def test_the_wait_ends_with_the_site(self):
+        self.assertEqual(ui_client.ready_steps_due(False, True, True, False), (False, False))
+        self.assertEqual(ui_client.ready_steps_due(True, False, False, False), (False, True))
+
+    def test_the_menubar_asks_it(self):
+        src = _read("src/menubar.py")
+        body = src[src.index("    def _apply_state("):]
+        body = body[:body.index("\n    def ", 10)]
+        self.assertIn("ui_client.ready_steps_due(", body)
+        self.assertEqual(src.count("self._on_ready()"), 1)
+        self.assertIn("if run_ready:\n            self._on_ready()", body)
+
+    def test_a_timed_out_first_run_ticks_no_step(self):
+        """The setup window's loop ends on a timeout as on a failed start:
+        before the block that ticks the steps it "missed" and says the
+        address is being published (found live: with no daemon state no
+        milestone came, WordPress was never installed, and the window
+        went on as if it had been)."""
+        src = _read("src/menubar.py")
+        body = src[src.index("    def _run_first_time_setup("):]
+        body = body[:body.index("\n    def ", 10)]
+        stop = body.index("if timed_out or launcher_failed[0]:")
+        self.assertIn("return", body[stop:stop + 120])
+        self.assertLess(stop, body.index("If launcher succeeded but we missed"))
+        self.assertLess(body.index("timed_out = True"), stop)
+        self.assertIn("timed_out = True", body[body.index("setup_timeout = 600"):stop])
+
+
 class TestStatusView(unittest.TestCase):
     """ui_client.status_view: the one view both UIs show of the daemon's
     state, the menubar's six categories and its freshness check."""
@@ -1090,6 +1200,61 @@ class TestModuleShape(unittest.TestCase):
         self.assertIn('buttons=["Cancel", "Restore"], default_button=0, cancel_button=0', restore_ui)
         self.assertIn("NSSecureTextField", restore_ui)
         self.assertIn('addButtonWithTitle_("Cancel").setKeyEquivalent_("\\x1b")', restore_ui)
+
+
+class TestTheBrowserIsTheCLIs(unittest.TestCase):
+    """Issue #546: `onionpress open` makes every choice of browser (which
+    one, Tor Browser's cold start and stale locks, the login page, the
+    extension wait, the download page); each UI keeps its menu item, the
+    install dialog and the install monitor's notification."""
+
+    BROWSER_LAUNCHERS = {"open", "xdg-open", "osascript", "torbrowser-launcher",
+                         "start-tor-browser", "gio", "sensible-browser"}
+    # What a UI still hands xdg-open, and why: a folder (the file manager)
+    # and the update notification's GitHub release page (no site, no token).
+    REVIEWED = {(TRAY, "DATA_DIR"), (TRAY, "url")}
+
+    def _launches(self, rel):
+        found = []
+        for node in ast.walk(ast.parse(_read(rel))):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in ("subprocess", "_sp")):
+                continue
+            if not node.args or not isinstance(node.args[0], ast.List):
+                continue
+            argv = node.args[0].elts
+            if (argv and isinstance(argv[0], ast.Constant)
+                    and argv[0].value in self.BROWSER_LAUNCHERS):
+                rest = ast.unparse(argv[1]) if len(argv) == 2 else ast.unparse(node.args[0])
+                found.append((rel, rest))
+        return found
+
+    def test_no_ui_launches_a_browser(self):
+        for rel in (MENUBAR, TRAY):
+            with self.subTest(rel=rel):
+                self.assertLessEqual(set(self._launches(rel)), self.REVIEWED,
+                                     self._launches(rel))
+
+    def test_no_ui_makes_a_browser_choice(self):
+        for rel in (MENUBAR, TRAY):
+            src = _read(rel)
+            for word in ("firefox.real", "torproject.org", '"--tor"', "-new-tab",
+                         "extension_connected_recently", "wait_for_extension_active",
+                         "is_tor_browser_installed", "is_brave_installed",
+                         "cleanup_stale_tor_browser_locks", "open_in_browser",
+                         "login_target", "login_url", "launcher_ops.open_onion", "op_browser.detect_best_browser"):
+                with self.subTest(rel=rel, word=word):
+                    self.assertNotIn(word, src)
+
+    def test_both_uis_open_through_the_cli(self):
+        menubar, tray = _read(MENUBAR), _read(TRAY)
+        self.assertIn('self.launcher.run_json("open", "onion", "--json"', menubar)
+        self.assertIn('answer.get("needs") == "tor-browser"', menubar)
+        self.assertIn('self.launcher.run_async("open", "get-tor-browser")', menubar)
+        self.assertIn('Launcher.run_json("open", "onion", "--json"', tray)
+        self.assertIn("ui_client.TOR_BROWSER_STARTING in line", tray)
+        self.assertEqual(ui_client.TOR_BROWSER_STARTING, launcher_ops.TOR_BROWSER_STARTING)
 
 
 if __name__ == "__main__":

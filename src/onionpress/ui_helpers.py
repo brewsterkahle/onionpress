@@ -150,44 +150,6 @@ class BackupProgressWindow:
         if on_done:
             main_thread(on_done)
 
-    def finish_with_restart(self, message):
-        """Close progress window, show alert with Restart Now button."""
-        if self._window:
-            self._window.orderOut_(None)
-            self._window = None
-        alert = AppKit.NSAlert.alloc().init()
-        alert.setMessageText_("Done")
-        alert.setInformativeText_(message)
-        alert.addButtonWithTitle_("Restart Now")
-        alert.addButtonWithTitle_("Later")
-        # Set app icon
-        import os
-        bundle = AppKit.NSBundle.mainBundle()
-        if bundle and bundle.resourcePath():
-            icon_path = os.path.join(bundle.resourcePath(), "app-icon.png")
-            if os.path.exists(icon_path):
-                icon = AppKit.NSImage.alloc().initWithContentsOfFile_(icon_path)
-                if icon:
-                    alert.setIcon_(icon)
-        response = alert.runModal()
-        if response == AppKit.NSAlertFirstButtonReturn:
-            # Restart: relaunch the outer OnionPress.app
-            # bundlePath() is MenubarApp inside OnionPress.app/Contents/Resources/MenubarApp
-            # Walk up to find the outer .app bundle
-            import subprocess
-            path = bundle.bundlePath()
-            while path and path != "/":
-                if path.endswith(".app") and not path.endswith("MenubarApp"):
-                    break
-                path = os.path.dirname(path)
-            if not path or path == "/":
-                # Fallback: try /Applications/OnionPress.app
-                path = "/Applications/OnionPress.app"
-            subprocess.Popen(["open", path])
-            import rumps
-            rumps.quit_application()
-
-
 class LogViewerActions(AppKit.NSObject):
     """Singleton handling custom log viewer menu actions."""
 
@@ -213,7 +175,10 @@ class LogViewerActions(AppKit.NSObject):
         viewer = self._active_viewer()
         if viewer:
             try:
-                open(viewer._file_path, 'w').close()
+                # The merged view clears only its window: the files are
+                # other processes' logs.
+                if viewer._tail is None:
+                    open(viewer._file_path, 'w').close()
                 viewer._text_view.textStorage().mutableString().setString_("")
                 viewer._offset = 0
             except Exception:
@@ -265,6 +230,7 @@ class LogViewerWindow:
     """A read-only log viewer window with live tailing."""
 
     _instances = {}  # file_path -> instance (singleton per file)
+    MERGED_KEY = "<every OnionPress log>"   # show_merged's, no file's path
 
     @classmethod
     def show_for_file(cls, file_path, title):
@@ -276,6 +242,21 @@ class LogViewerWindow:
             return existing
         inst = cls(file_path, title)
         cls._instances[file_path] = inst
+        inst._show()
+        return inst
+
+    @classmethod
+    def show_merged(cls, tail, title):
+        """Show (or refocus) the one viewer of every OnionPress log:
+        *tail* is a log_merge.MergedTail (`initial`, then `poll`)."""
+        existing = cls._instances.get(cls.MERGED_KEY)
+        if existing and existing._window and existing._window.isVisible():
+            existing._window.makeKeyAndOrderFront_(None)
+            AppKit.NSApp.activateIgnoringOtherApps_(True)
+            return existing
+        inst = cls(cls.MERGED_KEY, title)
+        inst._tail = tail
+        cls._instances[cls.MERGED_KEY] = inst
         inst._show()
         return inst
 
@@ -293,6 +274,7 @@ class LogViewerWindow:
         self._text_view = None
         self._offset = 0
         self._running = False
+        self._tail = None       # show_merged's source instead of the file
 
     def _show(self):
         style = (AppKit.NSWindowStyleMaskTitled
@@ -356,6 +338,16 @@ class LogViewerWindow:
 
     def _load_initial(self):
         """Read last 500 lines of the file and display them."""
+        if self._tail is not None:
+            try:
+                content = self._tail.initial(500)
+            except Exception:
+                content = ""
+            if content:
+                self._append_attributed(content)
+                end = self._text_view.textStorage().length()
+                self._text_view.scrollRangeToVisible_(AppKit.NSMakeRange(end, 0))
+            return
         try:
             if not os.path.exists(self._file_path):
                 self._offset = 0
@@ -429,6 +421,18 @@ class LogViewerWindow:
                 LogViewerWindow._instances.pop(self._file_path, None)
                 break
             try:
+                if self._tail is not None:
+                    new_content = self._tail.poll()
+                    if new_content:
+                        def append_merged(text=new_content):
+                            was_near = self._is_near_bottom()
+                            self._append_attributed(text)
+                            if was_near:
+                                end = self._text_view.textStorage().length()
+                                self._text_view.scrollRangeToVisible_(
+                                    AppKit.NSMakeRange(end, 0))
+                        main_thread(append_merged)
+                    continue
                 if not os.path.exists(self._file_path):
                     continue
                 file_size = os.path.getsize(self._file_path)

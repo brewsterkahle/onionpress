@@ -245,6 +245,41 @@ class TestLogs(Sandbox):
         self.assertEqual(rc, 1)
         self.assertIn("No launcher log yet", self.err.getvalue())
 
+    def test_all_is_every_log_as_one(self):
+        self._write("onionpress.log", ["[2026-12-11 18:33:27] ERROR: Docker daemon not ready"])
+        self._write("logs/menubar-2026-12-11-001.log",
+                    ["[2026-12-11 18:33:21] launcher: onionpress start",
+                     "[2026-12-11 18:33:28] onionpress start failed (rc=1)"])
+        rc = app_commands.logs_command(self.paths, FakeDocker(), "macos", "all", out=self.out)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.out.getvalue().splitlines(), [
+            "menubar | [2026-12-11 18:33:21] launcher: onionpress start",
+            "launcher| [2026-12-11 18:33:27] ERROR: Docker daemon not ready",
+            "menubar | [2026-12-11 18:33:28] onionpress start failed (rc=1)"])
+
+    def test_all_with_no_log_fails(self):
+        rc = app_commands.logs_command(self.paths, FakeDocker(), "linux", "all", out=self.out)
+        self.assertEqual(rc, 1)
+        self.assertIn("No logs yet", self.err.getvalue())
+
+    def test_all_follows_until_interrupted(self):
+        self._write("onionpress.log", ["[2026-12-11 18:00:00] one"])
+        naps = []
+
+        def nap(seconds):
+            naps.append(seconds)
+            if len(naps) == 2:
+                raise KeyboardInterrupt
+            with open(self.paths.log_file, "a") as f:
+                f.write("[2026-12-11 18:00:05] two\n")
+
+        with mock.patch.object(app_commands.time, "sleep", nap):
+            rc = app_commands.logs_command(self.paths, FakeDocker(), "linux", "all",
+                                           follow=True, out=self.out)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.out.getvalue().splitlines(), [
+            "launcher| [2026-12-11 18:00:00] one", "launcher| [2026-12-11 18:00:05] two"])
+
     def test_follow_runs_tail(self):
         path = self._write("onionpress.log", ["x"])
         with mock.patch.object(app_commands.subprocess, "call", return_value=0) as call:
@@ -323,7 +358,8 @@ class TestOpen(Sandbox):
             rc = app_commands.open_command("onion", self.paths, with_address(), out=self.out)
         self.assertEqual(rc, 0)
         oo.assert_called_once_with(f"http://{ADDR}/", docker=mock.ANY,
-                                   data_dir=self.paths.data_dir, say=mock.ANY)
+                                   data_dir=self.paths.data_dir, say=mock.ANY,
+                                   extension_wait=0)
         self.assertEqual(self.out.getvalue(), f"Opening http://{ADDR}/\n")
 
     def test_open_json_answers(self):
@@ -331,7 +367,8 @@ class TestOpen(Sandbox):
                 ({"ok": True, "browser": "Tor Browser"}, 0, None),
                 ({"paste_url": f"http://{ADDR}/?op_login=T"}, 0, "paste this"),
                 ({"ok": True, "launching": True}, 0, "starting already"),
-                ({"error": "No Tor-capable browser found", "no_browser": True}, 1, None)):
+                ({"error": "No Tor-capable browser found", "needs": "tor-browser",
+                  "download_url": "https://www.torproject.org/download/"}, 1, None)):
             with self.subTest(answer=answer):
                 with mock.patch.object(app_commands.launcher_ops, "open_onion",
                                        return_value=answer):
@@ -345,6 +382,28 @@ class TestOpen(Sandbox):
                         "onion", self.paths, with_address(), out=out), rc)
                     if text:
                         self.assertIn(text, out.getvalue())
+
+    def test_the_extension_wait_reaches_open_onion(self):
+        with mock.patch.object(app_commands.launcher_ops, "open_onion",
+                               return_value={"ok": True, "browser": "Firefox"}) as oo:
+            app_commands.open_command("onion", self.paths, with_address(), out=self.out,
+                                      extension_wait=5)
+        self.assertEqual(oo.call_args.kwargs["extension_wait"], 5)
+
+    def test_get_tor_browser_opens_the_download_page_with_no_token(self):
+        with mock.patch.object(app_commands.launcher_ops, "login_target") as lt, \
+                mock.patch.object(app_commands.launcher_ops, "open_onion") as oo, \
+                mock.patch.object(app_commands.launcher_ops, "open_in_browser") as ob:
+            out = io.StringIO()
+            rc = app_commands.open_command("get-tor-browser", self.paths, FakeDocker(),
+                                           json_output=True, out=out)
+        self.assertEqual(rc, 0)
+        ob.assert_called_once_with("https://www.torproject.org/download/")
+        lt.assert_not_called()
+        oo.assert_not_called()
+        self.assertEqual(json.loads(out.getvalue()),
+                         {"url": "https://www.torproject.org/download/", "ok": True,
+                          "browser": "default"})
 
     def test_onion_without_an_address_fails(self):
         with mock.patch.object(app_commands.launcher_ops, "open_onion") as oo:
@@ -380,6 +439,10 @@ class StubRegistrar:
         self.calls.append((name, address))
         return self.result
 
+    def release(self, name, address):
+        self.calls.append(("release", name, address))
+        return self.result
+
 
 class TestOnionname(Sandbox):
 
@@ -393,6 +456,55 @@ class TestOnionname(Sandbox):
         self.assertEqual(json.loads(out.getvalue()),
                          {"name": "alice", "address": ADDR, "registered": True,
                           "url": f"http://{ADDR}/alice/"})
+
+    def release(self, name, result="ok", docker=None, **kw):
+        reg = StubRegistrar(RegistrarResult(status=result))
+        out = io.StringIO()
+        rc = app_commands.onionname_release(name, self.paths, docker or with_address(),
+                                            self.log, json_output=True, out=out,
+                                            registrar=reg, **kw)
+        return rc, json.loads(out.getvalue()), reg
+
+    def test_release_gives_a_spare_name_back_and_writes_no_config(self):
+        self.config(ONIONNAME="testfa", ONIONNAME_ADDRESS=ADDR, ONIONNAME_REGISTERED="yes")
+        before = config.read_config(self.paths.config_file)
+        rc, answer, reg = self.release("alice-4929")
+        self.assertEqual((rc, answer), (0, {"ok": True, "name": "alice-4929", "address": ADDR}))
+        self.assertEqual(reg.calls, [("release", "alice-4929", ADDR)])
+        self.assertEqual(config.read_config(self.paths.config_file), before)
+
+    def test_release_refuses_the_sites_own_name_and_a_bad_one(self):
+        self.config(ONIONNAME="testfa", ONIONNAME_REGISTERED="yes")
+        rc, answer, reg = self.release("testfa")
+        self.assertEqual(rc, 2)
+        self.assertIn("this site's onionname", answer["error"])
+        rc, answer, reg2 = self.release("x'; DROP")
+        self.assertEqual(rc, 2)
+        self.assertEqual(reg.calls + reg2.calls, [])
+
+    def test_release_says_why_not(self):
+        for status, words in (("not_found", "no such name"), ("forbidden", "another address"),
+                              ("unreachable", "did not answer"), ("error", "an error")):
+            with self.subTest(status):
+                rc, answer, _ = self.release("old-name", result=status)
+                self.assertEqual((rc, answer["ok"]), (1, False))
+                self.assertIn(words, answer["error"])
+
+    def test_release_needs_the_site_running_and_an_onionhome(self):
+        rc, answer, reg = self.release("old-name", docker=FakeDocker())
+        self.assertEqual(rc, 1)
+        self.assertEqual(reg.calls, [])
+        self.config(ONIONHOME_ADDRESS="")
+        rc, answer, reg = self.release("old-name")
+        self.assertEqual(rc, 1)
+        self.assertIn("No OnionHome", answer["error"])
+        self.assertEqual(reg.calls, [])
+
+    def test_release_is_sent_while_onionheaven_is_off(self):
+        """Opting out is a reason to take a name back, not to keep it."""
+        self.config(REGISTER_WITH_ONIONHEAVEN="no")
+        rc, _answer, reg = self.release("old-name")
+        self.assertEqual((rc, len(reg.calls)), (0, 1))
 
     def test_set_registers_and_records(self):
         reg = StubRegistrar(RegistrarResult(status="ok"))

@@ -42,6 +42,8 @@ from . import launcher_ops
 
 BACKUP_PASSWORD_ENV = launcher_ops.BACKUP_PASSWORD_ENV
 HUB_RECOVERY_KEY_ENV = launcher_ops.HUB_RECOVERY_KEY_ENV
+# The progress line `open onion` says while a cold Tor Browser starts.
+TOR_BROWSER_STARTING = launcher_ops.TOR_BROWSER_STARTING
 # `onionpress setup` / `provision`'s admin password (setup_logic's
 # SETUP_PASSWORD_ENV; a test keeps them equal): in the environment the
 # UIs hand the launcher, never on its argv.
@@ -365,6 +367,27 @@ UNINSTALL_DELETES = (
 )
 
 
+def uninstall_app_line(app: dict) -> str:
+    """What became of OnionPress.app, from `onionpress uninstall --json`'s
+    "app" (uninstall.trash_app): the one wording for the CLI's closing line
+    and the menubar's last dialog. "" when there was no bundle (Linux)."""
+    if not app:
+        return ""
+    if app.get("trashed"):
+        return "OnionPress.app is in the Trash."
+    reason = app.get("reason")
+    if reason == "other-accounts":
+        who = ", ".join(app.get("accounts") or [])
+        return (f"OnionPress.app stays in Applications: OnionPress is still "
+                f"installed for {who}. Move it to the Trash once they have "
+                "uninstalled too.")
+    if reason == "unsure":
+        return ("OnionPress.app stays in Applications: OnionPress could not tell "
+                "whether another account on this Mac uses it. Move it to the "
+                "Trash if nobody does.")
+    return "Final step: move OnionPress.app to the Trash."
+
+
 def uninstall_warning(tail: str) -> str:
     """The first uninstall dialog's text, ending in *tail* (the Mac asks
     about a backup first; the Linux tray says a terminal opens)."""
@@ -372,6 +395,37 @@ def uninstall_warning(tail: str) -> str:
     return ("CRITICAL WARNING\n\nUninstalling will PERMANENTLY DELETE:\n"
             f"{items}\n\nYour site CANNOT BE RECOVERED unless you have a backup.\n\n"
             f"{tail}")
+
+
+# ─── A host cloudflared ──────────────────────────────────────────────────
+
+class Notice(NamedTuple):
+    title: str
+    body: str
+
+
+HOST_CLOUDFLARED_FIX = {
+    "macos": "  sudo cloudflared service uninstall\n  brew uninstall cloudflared",
+    "linux": "  sudo cloudflared service uninstall\n"
+             "  (or: sudo systemctl disable --now cloudflared)",
+}
+
+
+def host_cloudflared_notice(state: Optional[dict], os_name: str) -> Optional[Notice]:
+    """What both UIs show when the daemon's state says a cloudflared
+    serves the tunnel from the host too (`host_cloudflared`, the daemon's
+    check: onionpress.host_cloudflared, issue #547), else None."""
+    if not (isinstance(state, dict) and state.get("host_cloudflared") is True):
+        return None
+    where = "Mac (likely installed via Homebrew)" if os_name == "macos" else "computer"
+    return Notice(
+        "Host cloudflared Conflicts with OnionPress",
+        f"A system-level cloudflared service is running on this {where}.\n\n"
+        "OnionPress runs its own cloudflared inside Docker. Having both "
+        "causes intermittent 502 errors — about half of visitors will "
+        "see an error page.\n\n"
+        f"To fix, run in a terminal:\n{HOST_CLOUDFLARED_FIX.get(os_name, HOST_CLOUDFLARED_FIX['linux'])}\n\n"
+        "Then restart OnionPress.")
 
 
 # ─── Backup ──────────────────────────────────────────────────────────────
@@ -389,6 +443,29 @@ class BackupUI:
         (facts["output"]), or None for Cancel. *facts* is the check's
         answer (filename, output, address, username)."""
         raise NotImplementedError
+
+    def ask_static_site(self, facts: dict) -> Optional[bool]:
+        """Whether the static site at the root goes into the backup: True,
+        False, or None for Cancel (no backup). *facts* is the check's
+        "static_site"; the wording is static_site_backup_question's."""
+        raise NotImplementedError
+
+
+def static_site_backup_question(site: dict) -> str:
+    """The one wording of the backup's question about a static site
+    (the CLI's terminal prompt, the menubar's and the tray's dialogs)."""
+    size = ""
+    files, nbytes = site.get("files"), site.get("bytes")
+    if isinstance(files, int) and isinstance(nbytes, int):
+        size = f" ({files:,} files, {nbytes / (1024 * 1024):.1f} MB)"
+    return ("A static site is published at the root of this site's address"
+            f"{size}. Put a copy of it in the backup as well?")
+
+
+STATIC_SITE_BACKUP_DETAIL = (
+    "With it, a restore puts the static site back. Without it, the backup "
+    "holds WordPress only and the static site has to be published again "
+    "from its folder.")
 
 
 class BackupPlan(NamedTuple):
@@ -427,10 +504,17 @@ def plan_backup(launcher: Launcher, ui: BackupUI, *, default_user: str = "",
         problem = (ans or {}).get("error") or launcher_failure(
             out, err, "Could not verify the credentials")
         log(f"Backup: credential verification failed: {problem}")
+    site_args = []
+    if isinstance(ans.get("static_site"), dict):
+        take = ui.ask_static_site(ans["static_site"])
+        if take is None:
+            return None
+        site_args = ["--static-site", "yes" if take else "no"]
     output = ui.choose_output(ans)
     if output is None:
         return None
     args = ["backup", "--json", *(["-o", output] if output else []), *user_args]
+    args += site_args
     return BackupPlan(args, env, ans.get("username") or username or "", ans)
 
 
@@ -444,6 +528,10 @@ def backup_done_message(answer: dict, plan: Optional[BackupPlan] = None) -> str:
     size = answer.get("bytes")
     if size:
         msg += f" ({size / (1024 * 1024):.1f} MB)"
+    if answer.get("static_site") == "included":
+        msg += "\n\nThe static site is in the backup."
+    elif answer.get("static_site") == "left-out":
+        msg += "\n\nThe static site is not in the backup."
     for note in answer.get("notes") or []:
         msg += "\n\n" + note
     return msg
@@ -721,6 +809,27 @@ class StatusView(NamedTuple):
     title: str
     icon: str
     actions: frozenset
+
+
+def ready_steps_due(is_ready, was_ready, waiting, wp_installed):
+    """(run, waiting): whether a UI runs its ready steps now (the setup
+    window's completion, the first run's browser) and whether they wait
+    for WordPress's install.
+
+    The daemon's ready is the onion service answering, and the start
+    brings Tor up before setup: a site whose WordPress is not installed
+    (*wp_installed* is False; None is unknown and waits for nothing) has
+    only the installer to show, which the image refuses to every Tor
+    visitor. Its ready steps run on the first pass that no longer says
+    False, not on the pass that turned ready. *was_ready* is the pass
+    before, *waiting* this function's last answer."""
+    if not is_ready:
+        return False, False
+    if was_ready and not waiting:
+        return False, False
+    if wp_installed is False:
+        return False, True
+    return True, False
 
 
 def status_view(state: Optional[dict], now: float, *, daemon_seen: bool = True,

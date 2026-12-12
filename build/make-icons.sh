@@ -26,7 +26,9 @@
 #   time into every PNG, so a fresh render can never be byte-identical to a
 #   committed one; --verify therefore compares PIXELS for these three:
 #
-#     running   PIXEL-IDENTICAL  (-resize 75x88)
+#     running   PIXEL-IDENTICAL  (-resize 75x88; EQUIVALENT under some
+#                                 ImageMagick versions: 7.1.2-36 is 1/255
+#                                 off in part of one pixel)
 #     stopped   EQUIVALENT       (-grayscale Rec709Luma: ~2 px differ by
 #                                 2/255, ImageMagick version rounding. The
 #                                 obvious alternative, -colorspace Gray, is

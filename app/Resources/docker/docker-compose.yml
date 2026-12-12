@@ -42,7 +42,7 @@
 # back; none of them uses a capability (see each).
 services:
   tor:
-    image: ${ONIONPRESS_TOR_IMAGE:-ghcr.io/brewsterkahle/onionpress-tor:latest@sha256:c309c64ac057c83b74a77921f5fc39f0f41bd63e386825a584eb43aef7ed1fe3}
+    image: ${ONIONPRESS_TOR_IMAGE:-ghcr.io/brewsterkahle/onionpress-tor:latest@sha256:1f2e3013bfc1dcdd1eae713f1bfe19837bf467642495999bd6a0f48c273467bd}
     container_name: onionpress-tor
     logging:
       driver: json-file
@@ -126,7 +126,7 @@ services:
         protocol: tcp
 
   wordpress:
-    image: ${ONIONPRESS_WORDPRESS_IMAGE:-ghcr.io/brewsterkahle/onionpress-wordpress:latest@sha256:0a473bb33e400d03e7f794ce94a27d583cb1e44b697bbbef8455bbd73f8a7ca7}
+    image: ${ONIONPRESS_WORDPRESS_IMAGE:-ghcr.io/brewsterkahle/onionpress-wordpress:latest@sha256:75cdc75b8a19b98f718f87941a2b8d17974b0338a2d852b0d311ed3892767418}
     container_name: onionpress-wordpress
     logging:
       driver: json-file
@@ -176,6 +176,10 @@ services:
       - wordpress-data:/var/www/html
       - onionpress-data:/var/lib/onionpress
       - ${ONIONPRESS_DOCUMENTS_DIR:-/tmp/onionpress-no-docs}/Creations/My Creations:/var/www/html/wp-content/creations:rw
+      # A static site published with `onionpress site publish` (advanced;
+      # empty on every install that never ran it). Outside DocumentRoot:
+      # the image's onionpress-static-site.conf serves it, PHP off.
+      - site-data:/var/lib/onionpress-site
     depends_on:
       - db
     restart: unless-stopped
@@ -235,7 +239,7 @@ services:
       - "${ONIONPRESS_BIND_HOST:-127.0.0.1}:${ONIONPRESS_WP_PORT:-8080}:80"
 
   db:
-    image: ghcr.io/brewsterkahle/onionpress-mariadb:13.0.2@sha256:f4054da26e3a9dd6c8b5cc97363e544408b15c0fb369d7359c25dc04826eb6e1
+    image: ghcr.io/brewsterkahle/onionpress-mariadb:13.0.2@sha256:54f493ea0d60b621a5bff84e5b20100f8b86b6efa6b79158e04756c5194a5e4d
     container_name: onionpress-db
     logging:
       driver: json-file
@@ -290,7 +294,7 @@ services:
   # over a unix socket on a volume only these two services mount, and has
   # no network at all (no WEBHOOK_URL/APPRISE_URL is configured).
   autoheal:
-    image: ghcr.io/brewsterkahle/onionpress-autoheal:latest@sha256:53320121f32db551b8e19cdd5ff28eb1e5cece62845cc46683d4479b6a58b77e
+    image: ghcr.io/brewsterkahle/onionpress-autoheal:latest@sha256:4ae07b4de429b805f520e05ef0b241fed8b8d861c6a4e0c367bf042357bc8af5
     container_name: onionpress-autoheal
     logging:
       driver: json-file
@@ -380,7 +384,7 @@ services:
   # SOCKS-only Tor with no network instead of trying to be the site's Tor.
   # Refusals and every request are logged (`docker logs onionheaven-farm`).
   onionheaven-farm:
-    image: ${ONIONHEAVEN_IMAGE:-${ONIONPRESS_TOR_IMAGE:-ghcr.io/brewsterkahle/onionpress-tor:latest@sha256:c309c64ac057c83b74a77921f5fc39f0f41bd63e386825a584eb43aef7ed1fe3}}
+    image: ${ONIONHEAVEN_IMAGE:-${ONIONPRESS_TOR_IMAGE:-ghcr.io/brewsterkahle/onionpress-tor:latest@sha256:1f2e3013bfc1dcdd1eae713f1bfe19837bf467642495999bd6a0f48c273467bd}}
     container_name: onionheaven-farm
     logging:
       driver: json-file
@@ -393,7 +397,7 @@ services:
       - NO_ONION_SERVICE=1
       # Takeover workers run this, the same reference as `image:` above —
       # never a floating tag (onionheaven-farm.py's takeover_image).
-      - ONIONHEAVEN_IMAGE=${ONIONHEAVEN_IMAGE:-${ONIONPRESS_TOR_IMAGE:-ghcr.io/brewsterkahle/onionpress-tor:latest@sha256:c309c64ac057c83b74a77921f5fc39f0f41bd63e386825a584eb43aef7ed1fe3}}
+      - ONIONHEAVEN_IMAGE=${ONIONHEAVEN_IMAGE:-${ONIONPRESS_TOR_IMAGE:-ghcr.io/brewsterkahle/onionpress-tor:latest@sha256:1f2e3013bfc1dcdd1eae713f1bfe19837bf467642495999bd6a0f48c273467bd}}
       # What each worker is told to hold at most (MAX_TAKEOVER_SERVICES);
       # the same value the onionheaven container plans with.
       - ONIONHEAVEN_MAX_SERVICES=${ONIONHEAVEN_MAX_SERVICES:-50}
@@ -411,7 +415,7 @@ services:
     restart: unless-stopped
 
   onionheaven:
-    image: ${ONIONHEAVEN_IMAGE:-${ONIONPRESS_TOR_IMAGE:-ghcr.io/brewsterkahle/onionpress-tor:latest@sha256:c309c64ac057c83b74a77921f5fc39f0f41bd63e386825a584eb43aef7ed1fe3}}
+    image: ${ONIONHEAVEN_IMAGE:-${ONIONPRESS_TOR_IMAGE:-ghcr.io/brewsterkahle/onionpress-tor:latest@sha256:1f2e3013bfc1dcdd1eae713f1bfe19837bf467642495999bd6a0f48c273467bd}}
     container_name: onionheaven
     logging:
       driver: json-file
@@ -448,11 +452,11 @@ services:
     # Starts Tor with su (SETGID, SETUID). DAC_OVERRIDE: the data migration
     # reads and clears the old location in /var/lib/onionpress (www-data's,
     # 0750; without it a first move with keys at stake refuses to start), and
-    # the watchdog and the tor-manager read the control cookie in
-    # debian-tor's /var/lib/tor. /var/lib/tor comes from the image, already
-    # debian-tor's and private, so the entrypoint's chown -R and chmod 700 of
-    # it change nothing: no CHOWN or FOWNER (the chmod logs "Operation not
-    # permitted" and Tor starts). The Docker socket needs no capability: it
+    # the watchdog reads the control cookie in debian-tor's /var/lib/tor.
+    # /var/lib/tor comes from the image, already debian-tor's and private,
+    # so the entrypoint's chown -R and chmod 700 of it change nothing: no
+    # CHOWN or FOWNER (the chmod logs "Operation not permitted" and Tor
+    # starts). The Docker socket needs no capability: it
     # is root's (the user's under rootless Docker), and so is this process.
     cap_drop:
       - ALL
@@ -477,6 +481,10 @@ volumes:
     name: onionpress-wordpress-data
   db-data:
     name: onionpress-db-data
+  # `onionpress site publish`'s generations (static_site.py). Derived from
+  # the owner's own folder: in no backup, removed with the other volumes.
+  site-data:
+    name: onionpress-site-data
   onionpress-data:
     name: onionpress-persistent-data
   # The OnionHeaven hub data: the registry and the onion service key of

@@ -36,7 +36,8 @@ sys.path.insert(0, os.path.join(PROJECT_ROOT, "src"))
 from onionpress import (  # noqa: E402
     analytics_sharing, app_commands, backup, bundled_plugins, cli, config, confirm, containers, daemon,
     derivatives, docker_versions, handle_action, key_import, launcher_ops, multisite, onionheaven,
-    ports, redact, scrub, secrets_file, setup_logic, start, status_writer, wordpress_egress,
+    ports, redact, scrub, secrets_file, setup_logic, start, static_site, status_writer,
+    wordpress_egress,
 )
 from onionpress.platform import OS  # noqa: E402
 
@@ -150,32 +151,61 @@ ROWS = [
     Row("check-docker", ["check-docker", "--json"], "docker_versions.check_command",
         mock.call(ANY, json_output=True, out=ANY), rc=1, returns=1, setup_cli=False),
     Row("open", ["open", "onion"], "app_commands.open_command",
-        mock.call("onion", ANY, ANY, json_output=False, out=ANY), rc=0, returns=0),
-    Row("open", ["open", "onion", "--json"], "app_commands.open_command",
-        mock.call("onion", ANY, ANY, json_output=True, out=ANY), rc=1, returns=1),
+        mock.call("onion", ANY, ANY, json_output=False, out=ANY, extension_wait=0),
+        rc=0, returns=0),
+    Row("open", ["open", "onion", "--json", "--extension-wait", "5"],
+        "app_commands.open_command",
+        mock.call("onion", ANY, ANY, json_output=True, out=ANY, extension_wait=5),
+        rc=1, returns=1),
+    Row("open", ["open", "get-tor-browser"], "app_commands.open_command",
+        mock.call("get-tor-browser", ANY, ANY, json_output=False, out=ANY, extension_wait=0),
+        rc=0, returns=0),
     Row("onionname show", ["onionname", "show", "--json"], "app_commands.onionname_show",
         mock.call(ANY, json_output=True, out=ANY), rc=0, returns=0),
     Row("onionname set", ["onionname", "set", "new-name", "--rename-admin", "--json"],
         "app_commands.onionname_set",
         mock.call("new-name", ANY, ANY, "linux", ANY, json_output=True, out=ANY,
                   rename_admin=True), rc=0, returns=0),
+    Row("site publish", ["site", "publish", "/out", "--unsandboxed", "--check", "--json"],
+        "static_site.run_site_command", mock.call(ANY, ANY, ANY, ANY), rc=0, returns=0,
+        setup_cli=False,
+        check=lambda t, m: t.assertEqual(
+            (m.call_args.args[0].folder, m.call_args.args[0].unsandboxed,
+             m.call_args.args[0].check, m.call_args.args[0].json),
+            ("/out", True, True, True))),
+    Row("site status", ["site", "status"], "static_site.run_site_command",
+        mock.call(ANY, ANY, ANY, ANY), rc=0, returns=0, setup_cli=False),
+    Row("site rollback", ["site", "rollback", "20261204T101500Z-0a1b2c3d"],
+        "static_site.run_site_command", mock.call(ANY, ANY, ANY, ANY), rc=3, returns=3,
+        setup_cli=False,
+        check=lambda t, m: t.assertEqual(m.call_args.args[0].generation,
+                                         "20261204T101500Z-0a1b2c3d")),
+    Row("site remove", ["site", "remove", "--json"], "static_site.run_site_command",
+        mock.call(ANY, ANY, ANY, ANY), rc=0, returns=0, setup_cli=False),
     Row("onionname set", ["onionname", "set", "my-name"], "app_commands.onionname_set",
         mock.call("my-name", ANY, ANY, "linux", ANY, json_output=False, out=ANY,
                   rename_admin=False),
         rc=2, returns=2,
+        check=lambda t, m: cli._hub_context.assert_called_once()),
+    Row("onionname release", ["onionname", "release", "old-name", "--json"],
+        "app_commands.onionname_release",
+        mock.call("old-name", ANY, ANY, ANY, json_output=True, out=ANY), rc=1, returns=1,
         check=lambda t, m: cli._hub_context.assert_called_once()),
     Row("get", ["get", "-i", "--max-time", "5", f"http://{ONION}/x"],
         "CLI().cmd_get", mock.call(f"http://{ONION}/x", headers=True, max_time=5)),
     Row("get", ["get", ONION], "CLI().cmd_get",
         mock.call(ONION, headers=False, max_time=cli.GET_DEFAULT_MAX_TIME)),
     Row("backup", ["backup", "-o", "/out/b.zip", "--user", "me"], "CLI().cmd_backup",
-        mock.call("pw", "/out/b.zip", "me", check=False, json_output=False),
+        mock.call("pw", "/out/b.zip", "me", check=False, json_output=False, static_site=None),
         env={cli.BACKUP_PASSWORD_ENV: "pw"}),
     Row("backup", ["backup", "--check", "--json"], "CLI().cmd_backup",
-        mock.call("pw", None, None, check=True, json_output=True),
+        mock.call("pw", None, None, check=True, json_output=True, static_site=None),
+        env={cli.BACKUP_PASSWORD_ENV: "pw"}),
+    Row("backup", ["backup", "--json", "--static-site", "no"], "CLI().cmd_backup",
+        mock.call("pw", None, None, check=False, json_output=True, static_site="no"),
         env={cli.BACKUP_PASSWORD_ENV: "pw"}),
     Row("backup", ["backup"], "CLI().cmd_backup",
-        mock.call("from-stdin", None, None, check=False, json_output=False),
+        mock.call("from-stdin", None, None, check=False, json_output=False, static_site=None),
         stdin="from-stdin\n"),
     Row("restore", ["restore", "/b.zip"], "CLI().cmd_restore",
         mock.call("pw", "/b.zip", "", confirmed=frozenset(), json_output=False),
@@ -289,7 +319,7 @@ ROWS = [
         mock.call("overview", ANY, json_output=True)),
     Row("import-key", ["import-key", "--check", "--json", "--confirmed", "address-change", "-"],
         "key_import.run", mock.call(ANY, paths=ANY, docker=ANY, containers=ANY, log=ANY,
-                                    release=ANY, linux=True),
+                                    release=ANY, os_name="linux"),
         setup_cli=False,
         check=lambda t, m: (
             t.assertEqual(m.call_args.args[0].key, "-"),
@@ -298,7 +328,7 @@ ROWS = [
             t.assertEqual(confirm.given(m.call_args.args[0]), frozenset({"address-change"})))),
     Row("import-key", ["import-key", "--file", "/k/hs_ed25519_secret_key"],
         "key_import.run", mock.call(ANY, paths=ANY, docker=ANY, containers=ANY, log=ANY,
-                                    release=ANY, linux=False),
+                                    release=ANY, os_name="macos"),
         os_name="macos", setup_cli=False,
         check=lambda t, m: t.assertEqual(m.call_args.args[0].file, "/k/hs_ed25519_secret_key")),
     Row("onionheaven-unregister", ["onionheaven-unregister", "--reason", "reset",
@@ -380,7 +410,7 @@ ROWS = [
     # (tests/test_terminal_setup.py), never OnionPressCLI.
     Row("setup", ["setup", "--user", "alice", "--title", "T", "--launcher", "/l"],
         "setup_logic.setup_from_terminal",
-        mock.call(data_dir=ANY, mac=False, launcher_bin=ANY, docker=ANY, manager=ANY,
+        mock.call(data_dir=ANY, os_name="linux", launcher_bin=ANY, docker=ANY, manager=ANY,
                   user="alice", title="T", from_backup="", ia_account="", log=ANY,
                   restore=ANY, language="en_US", paths=ANY, interactive=True,
                   register_later=False, report={}, say=print),
@@ -389,7 +419,7 @@ ROWS = [
             (m.call_args.kwargs["user"], m.call_args.kwargs["title"],
              m.call_args.kwargs["launcher_bin"]), ("alice", "T", "/l"))),
     Row("setup", ["setup", "--from-backup", "/b.zip"], "setup_logic.setup_from_terminal",
-        mock.call(data_dir=ANY, mac=False, launcher_bin=ANY, docker=ANY, manager=ANY,
+        mock.call(data_dir=ANY, os_name="linux", launcher_bin=ANY, docker=ANY, manager=ANY,
                   user="", title="", from_backup="/b.zip", ia_account="", log=ANY,
                   restore=ANY, language="en_US", paths=ANY, interactive=True,
                   register_later=False, report={}, say=print),
@@ -398,7 +428,7 @@ ROWS = [
     Row("setup", ["setup", "--user", "alice", "--title", "T", "--language", "fr_FR",
                   "--register-later", "--json"],
         "setup_logic.setup_from_terminal",
-        mock.call(data_dir=ANY, mac=False, launcher_bin=ANY, docker=ANY, manager=ANY,
+        mock.call(data_dir=ANY, os_name="linux", launcher_bin=ANY, docker=ANY, manager=ANY,
                   user="alice", title="T", from_backup="", ia_account="", log=ANY,
                   restore=ANY, language="fr_FR", paths=ANY, interactive=False,
                   register_later=True, report=ANY, say=ANY),
@@ -420,24 +450,24 @@ ROWS = [
                              "--scripts-dir", "/s", "--themes-dir", "/t", "--plugins-dir", "/p",
                              "--wp-port", "18080", "--errors-file", "/e"],
         "start.start_containers",
-        mock.call(ANY, mac=True, wp_port=18080, errors=ANY, bin_dir="/b", scripts_dir="/s",
+        mock.call(ANY, os_name="macos", wp_port=18080, errors=ANY, bin_dir="/b", scripts_dir="/s",
                   themes_dir="/t", plugins_dir="/p", until_core=False, log=ANY),
         rc=0, os_name="macos", returns=0,
         check=lambda t, m: (t.assertEqual(m.call_args.args[0].paths.docker_dir, "/d"),
                             t.assertEqual(m.call_args.kwargs["errors"].path, "/e"))),
     Row("start-containers", ["start-containers", "--until-core"], "start.start_containers",
-        mock.call(ANY, mac=False, wp_port=8080, errors=None, bin_dir=ANY, scripts_dir="",
+        mock.call(ANY, os_name="linux", wp_port=8080, errors=None, bin_dir=ANY, scripts_dir="",
                   themes_dir="", plugins_dir="", until_core=True, log=ANY),
         rc=3, returns=3),
     # #442.7: the launchers' start_post_up() is start.post_up; best effort, 0.
     Row("start-post-up", ["start-post-up", "--wordpress-installed", "yes", "--docker-dir", "/d",
                           "--scripts-dir", "/s", "--themes-dir", "/t", "--plugins-dir", "/p"],
-        "start.post_up", mock.call(ANY, mac=False, installed=True, errors=None,
+        "start.post_up", mock.call(ANY, os_name="linux", installed=True, errors=None,
                                    themes_dir="/t", plugins_dir="/p", scripts_dir="/s", log=ANY),
         rc=0, returns=None),
     Row("start-post-up", ["start-post-up", "--wordpress-installed", "no", "--themes-dir", "/t",
                           "--plugins-dir", "/p", "--errors-file", "/e"],
-        "start.post_up", mock.call(ANY, mac=True, installed=False, errors=ANY,
+        "start.post_up", mock.call(ANY, os_name="macos", installed=False, errors=ANY,
                                    themes_dir="/t", plugins_dir="/p", scripts_dir="", log=ANY),
         rc=0, os_name="macos", returns=mock.Mock(side_effect=RuntimeError("x"))),
     # Phase 4 (#120): the launchers' migrate_key_volume() is ContainerManager's;
@@ -475,12 +505,6 @@ ROWS = [
         "derivatives.regeneration_pending", mock.call(D(""), ANY), rc=0, returns=True),
     Row("regenerate-derivatives-pending", ["regenerate-derivatives-pending"],
         "derivatives.regeneration_pending", mock.call(D(""), ANY), rc=1, returns=False),
-    # Issue #345: what the Linux launcher's is_onionheaven_hub() ran (the
-    # function had no caller left and went).
-    Row("is-onionheaven-hub", ["is-onionheaven-hub", ONION],
-        "onionheaven.is_onionheaven_instance", mock.call(ONION), rc=0, returns=True),
-    Row("is-onionheaven-hub", ["is-onionheaven-hub"],
-        "onionheaven.is_onionheaven_instance", mock.call(""), rc=1, returns=False),
     # #442.3: the launchers' install_bundled_plugins() / setup_bundled_plugins()
     # are onionpress.bundled_plugins, never OnionPressCLI; best effort, so 0
     # whatever happens (a raised error is a logged WARNING).
@@ -594,6 +618,7 @@ ROWS = [
 ]
 
 MODULES = {
+    "static_site": static_site,
     "cli": cli, "config": config, "handle_action": handle_action, "onionheaven": onionheaven,
     "multisite": multisite, "scrub": scrub, "redact": redact, "backup": backup,
     "wordpress_egress": wordpress_egress, "launcher_ops": launcher_ops,
@@ -607,7 +632,7 @@ MODULES = {
 
 # Subcommands that only group others: without a subcommand each prints
 # its help and exits 1 (TestDispatch); their children are the census's.
-PARENTS = {("config",), ("hub-recovery-key",), ("onionname",)}
+PARENTS = {("config",), ("hub-recovery-key",), ("onionname",), ("site",)}
 
 
 def leaves(tree):
@@ -800,6 +825,11 @@ class TestDispatch(unittest.TestCase):
         rc, out, _ = self._main(["hub-recovery-key"])
         self.assertEqual(rc, 1)
         self.assertIn("usage: onionpress hub-recovery-key", out)
+
+    def test_site_without_a_subcommand_is_help(self):
+        rc, out, _ = self._main(["site"])
+        self.assertEqual(rc, 1)
+        self.assertIn("usage: onionpress site", out)
 
     def test_config_without_a_subcommand_is_help(self):
         rc, out, _ = self._main(["config"])

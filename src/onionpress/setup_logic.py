@@ -8,6 +8,7 @@ Keeps step definitions, name utilities, and provisioning in one place
 so both platforms stay in sync without copy-paste.
 """
 
+import collections
 import os
 import re
 import subprocess
@@ -15,6 +16,7 @@ from typing import Callable, Optional
 
 from onionpress import key_manager, onion_hostname, wp_files
 from onionpress import onionnames_client as _onc
+from onionpress.platform import OS
 
 # ─── Branded installs ────────────────────────────────────────────────────────
 
@@ -279,48 +281,110 @@ def set_wp_user_password(login, password, *, docker, timeout=60):
                    input=f"{login}\n{password}", timeout=timeout)
 
 
-# The admin's login renamed (`onionpress onionname set --rename-admin`,
+# Rename a WordPress login (the admin's, when its onionname had to change
 # after a collision): wp_update_user() never changes user_login, so the
-# row is updated through $wpdb, both logins on stdin (never in the code or
+# row is updated through $wpdb, the logins on stdin (never in the code or
 # an argv), the user cache cleared and, on a multisite, the super admins'
 # list (site_admins holds logins) moved along with it.
-WP_RENAME_USER_PHP = r'''
+#
+# Whose login: the user named by the old onionname, else the install's
+# owner (user 1, when it is the super admin, or the administrator of a
+# single site). The config's ONIONNAME is not always the admin's login: a
+# name changed after setup without the rename (a plain `onionname set`, a
+# hand edit) left ONIONNAME=alice beside an admin `testfa`, and the rename
+# after alice's collision found "no such user" (2026-12-11).
+#
+# stdin: old, new, then "check" (say who would be renamed, change nothing)
+# or "rename". The last line of stdout is "Owner: <login>" or
+# "Renamed: <login>"; a refusal is "Error: ..." on stderr, exit 1.
+WP_RENAME_USER_PHP = r"""
 $in = explode("\n", file_get_contents("php://stdin"));
 $old = trim($in[0]);
 $new = isset($in[1]) ? trim($in[1]) : "";
-$u = get_user_by("login", $old);
-if (!$u || $new === "") { fwrite(STDERR, "Error: no such user\n"); exit(1); }
-if (get_user_by("login", $new)) { fwrite(STDERR, "Error: that login is taken\n"); exit(1); }
-global $wpdb;
-if (false === $wpdb->update($wpdb->users, array("user_login" => $new, "user_nicename" => sanitize_title($new)), array("ID" => $u->ID))) {
-    fwrite(STDERR, "Error: the update failed\n"); exit(1);
+$mode = isset($in[2]) ? trim($in[2]) : "";
+if ($new === "") { fwrite(STDERR, "Error: no new login given\n"); exit(1); }
+$u = $old === "" ? false : get_user_by("login", $old);
+if (!$u) {
+    $owner = get_user_by("id", 1);
+    if ($owner && (is_multisite() ? is_super_admin($owner->ID) : user_can($owner, "manage_options"))) { $u = $owner; }
 }
-clean_user_cache($u->ID);
-if (is_multisite()) {
-    $admins = (array) get_site_option("site_admins", array());
-    $i = array_search($old, $admins, true);
-    if ($i !== false) { $admins[$i] = $new; update_site_option("site_admins", array_values($admins)); }
+if (!$u) { fwrite(STDERR, "Error: WordPress has no user '" . $old . "' and no owner (user 1) to rename\n"); exit(1); }
+$was = $u->user_login;
+$other = get_user_by("login", $new);
+if ($other && (int) $other->ID !== (int) $u->ID) { fwrite(STDERR, "Error: another WordPress user already has the login '" . $new . "'\n"); exit(1); }
+if ($mode !== "rename") { echo "Owner: " . $was . "\n"; exit(0); }
+if ($was !== $new) {
+    global $wpdb;
+    if (false === $wpdb->update($wpdb->users, array("user_login" => $new, "user_nicename" => sanitize_title($new)), array("ID" => $u->ID))) {
+        fwrite(STDERR, "Error: the database update failed\n"); exit(1);
+    }
+    clean_user_cache($u->ID);
+    if (is_multisite()) {
+        $admins = (array) get_site_option("site_admins", array());
+        $i = array_search($was, $admins, true);
+        if ($i !== false) { $admins[$i] = $new; update_site_option("site_admins", array_values($admins)); }
+    }
 }
-echo "Success: renamed\n";
-'''
+echo "Renamed: " . $was . "\n";
+"""
+
+# What the admin's rename answered: *login* is the login it found (the
+# one renamed, or that would be), *error* why not.
+AdminRename = collections.namedtuple("AdminRename", "ok login error")
+
+# A login as it may be shown and logged: what comes back is the
+# container's to choose.
+_SHOWN_LOGIN = re.compile(r"[A-Za-z0-9 _.@-]{1,60}")
+
+
+def _last_line(text: str) -> str:
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def _admin_rename(old_login, new_login, mode, *, docker, log) -> AdminRename:
+    ok, _reason = validate_onionname(new_login)
+    # The old name only finds the user; one that is no onionname finds none.
+    old = old_login if validate_onionname(old_login)[0] else ""
+    if not ok:
+        log(f"ERROR: {new_login!r} is not a valid onionname; the admin is not renamed")
+        return AdminRename(False, "", "the new name is not a valid onionname")
+    # --url as the provisioning's calls have it: without it wp-config's
+    # HTTP_HOST warning is the first thing on stderr.
+    r = _run_wp(docker, ["eval", WP_RENAME_USER_PHP, "--url=http://localhost/"],
+                input=f"{old}\n{new_login}\n{mode}", timeout=30)
+    if r.returncode != 0:
+        # The reason is wp-cli's last line, after any PHP notice: the
+        # first 200 characters once held only a warning and "Err".
+        error = _last_line(r.stderr) or _last_line(r.stdout) or "WordPress did not answer"
+        if error.startswith("Error: "):
+            error = error[len("Error: "):]
+        return AdminRename(False, "", error[:300])
+    marker, _, login = _last_line(r.stdout).partition(": ")
+    if marker not in ("Owner", "Renamed") or not _SHOWN_LOGIN.fullmatch(login):
+        login = ""
+    return AdminRename(True, login, "")
+
+
+def check_admin_rename(old_login: str, new_login: str, *, docker,
+                       log: Callable[[str], None]) -> AdminRename:
+    """Would rename_wp_user work? Changes nothing: asked before a new
+    onionname is registered and recorded, so a rename that cannot be done
+    (WordPress down, the login taken) leaves no name half changed."""
+    return _admin_rename(old_login, new_login, "check", docker=docker, log=log)
 
 
 def rename_wp_user(old_login: str, new_login: str, *, docker,
-                   log: Callable[[str], None]) -> bool:
-    """Rename WordPress user *old_login* to *new_login* (both valid
-    onionnames, checked here again). True when renamed."""
-    for name in (old_login, new_login):
-        if not validate_onionname(name)[0]:
-            log(f"ERROR: {name!r} is not a valid onionname; the admin is not renamed")
-            return False
-    r = _run_wp(docker, ["eval", WP_RENAME_USER_PHP], input=f"{old_login}\n{new_login}",
-                timeout=30)
-    if r.returncode != 0:
-        log(f"WARNING: renaming the WordPress admin {old_login!r} failed: "
-            f"{(r.stderr or '').strip()[:200]}")
-        return False
-    log(f"WordPress admin renamed: {old_login!r} -> {new_login!r}")
-    return True
+                   log: Callable[[str], None]) -> AdminRename:
+    """Rename the WordPress admin to *new_login* (a valid onionname,
+    checked here again): the user whose login is *old_login*, else the
+    install's owner."""
+    result = _admin_rename(old_login, new_login, "rename", docker=docker, log=log)
+    if result.ok:
+        log(f"WordPress admin renamed: {result.login or old_login!r} -> {new_login!r}")
+    else:
+        log(f"WARNING: renaming the WordPress admin to {new_login!r} failed: {result.error}")
+    return result
 
 
 # ─── Provisioning ────────────────────────────────────────────────────────────
@@ -1195,7 +1259,7 @@ def setup_onionname(user: str, *, paths, docker, os_name: str,
     return ""
 
 
-def setup_from_terminal(*, data_dir: str, mac: bool, launcher_bin: str, docker,
+def setup_from_terminal(*, data_dir: str, os_name: str, launcher_bin: str, docker,
                         manager, user: str = "", title: str = "", from_backup: str = "",
                         ia_account: str = "", log: Callable[[str], None],
                         say: Callable[[str], None] = print, input_func=input,
@@ -1220,6 +1284,7 @@ def setup_from_terminal(*, data_dir: str, mac: bool, launcher_bin: str, docker,
     (setup_onionname), *interactive* False to ask nothing (a missing or
     invalid answer, a taken name, is SETUP_FAILED with the reason in
     *report*, which also gets the name installed under)."""
+    mac = OS(os_name) is OS.MACOS
     report = report if report is not None else {}
     paths = paths or _setup_paths(data_dir)
     if not interactive:
@@ -1289,7 +1354,7 @@ def setup_from_terminal(*, data_dir: str, mac: bool, launcher_bin: str, docker,
             report["error"] = why
             return SETUP_FAILED
         user = setup_onionname(user, paths=paths, docker=docker,
-                               os_name="macos" if mac else "linux", log=log, say=say,
+                               os_name=os_name, log=log, say=say,
                                input_func=input_func if interactive else None,
                                register_later=register_later, registrar=registrar,
                                report=report)

@@ -24,8 +24,24 @@
 - Launcher `app/MacOS/onionpress` (Mac) and `linux/onionpress` (Linux);
   Docker containers (tor, wordpress, mariadb, onionheaven…) run inside a
   Colima VM on macOS.
+- **A function that differs by platform takes `os_name`** (`"macos"` /
+  `"linux"`, `detect_os().value`; read as `OS(os_name)`, so any other name
+  raises), never a `mac=` or `linux=` flag. `TestPlatformName` in
+  `tests/test_first_run_key_seed.py` (a census).
 - Logs in `~/.onionpress/` (`logs/`, `onionpress.log`, `launcher.log`);
   user-visible content in `~/OnionPress/` (backups, Creations).
+- **A person reads the logs as one**: `log_merge.MergedTail` (the
+  daemon's, the launcher's `onionpress.log`, the menubar's or tray's, the
+  Mac entry script's; each line tagged with its source, in time order,
+  nothing written) is what `onionpress logs --all`, the menubar's View
+  Logs and the tray's log viewer show. A new process's log gets a row in
+  `log_merge.sources`; each process still writes only its own file.
+  `tests/test_log_merge.py`.
+- **One Colima start at a time**: `start_vm` holds `.vm-start.lock`
+  (`take_vm_start_lock`; a later caller waits for a live holder, a dead
+  one's lock is taken over), since launcher.sh's `start-vm` may still be
+  starting the VM when the menubar runs `start`. `TestStartVm` in
+  `tests/test_launcher_dispatch_mac.py`.
 
 ## Repo Layout
 - `src/menubar.py` — py2app entry point, the only flat module.
@@ -128,7 +144,9 @@
   a version means its new hash. `tests/test_dmg_build_pins.py`.
 - **A release's Mac app is universal** (`ONIONPRESS_RELEASE_BUILD=1`
   refuses single-arch Python; every Mach-O must have arm64 + x86_64). The
-  `.deb`'s files are root's, with no AppleDouble `._` members (run
+  `.deb`'s files are root's, with no AppleDouble `._` members and no PAX
+  headers (dpkg cannot unpack them; the Mac's bsdtar writes GNU tar
+  without xattrs, `build/check-deb-tar.py` checks; run
   `build/check-deb.sh` on any package before handing it out).
   `tests/test_build_release_hygiene.py`.
 - CI rebuilds, lintian-checks and attests the `.deb` on every published
@@ -244,6 +262,25 @@
   DOCKER_HOST before the first `docker` call (a preset one kept; the unit
   sets no DOCKER_HOST, and must not: a system-Docker install has none).
   `TestPlatformSeams` in `tests/test_linux_daemon.py`.
+- **"Offline" is the host's network, never the stack** (#139): the
+  route check reads the routing table on both platforms (Linux `/proc`,
+  where a reject or `lo` entry is no route: IPv6 always lists one as a
+  default; Mac `route -n get default`: no interface scan, no
+  SCNetworkReachability, no packet, so no Local Network prompt); the
+  daemon's has-internet is `HealthChecker.network_reachable`: that and
+  Tor's control port not saying it reaches no relay
+  (`tor_no_network_reason`: a warned connection-class bootstrap
+  problem, `network-liveness` down, or no OR connection open: a
+  captive portal). No answer from Tor is never offline. Time offline
+  is not time stuck: the clock restarts when the internet comes back.
+  `TestCheckInternetConnectivity`, `TestTorReportsNoNetwork` in
+  `tests/test_onionpress_health.py`, `test_time_offline_does_not_count_towards_stuck`
+  in `tests/test_mac_daemon.py`.
+- T1 (b) (`e2e/test_t1_b_chaos.py`) pauses tor, flaps its networks, and
+  (Linux VM only) takes the default route away and plays a captive
+  portal: no republish, "offline" for the host faults and never for
+  tor paused, never "stuck", available again at the same address.
+  `ChaosTest` in `tests/test_e2e_harness.py`.
 - The watchdog is started only through entrypoint.sh's `supervise_watchdog`
   (a function, not a `*tor-watchdog*` script: hosts signal
   `pgrep -f '[t]or-watchdog'`). `tests/test_tor_watchdog_supervised.py`.
@@ -261,6 +298,9 @@
 ## Test suite
 - `make test-unit` (`unittest discover`, uv, Python 3.14, PyNaCl). **No
   pytest**: every test file holds `unittest.TestCase` classes.
+- **A PHP-run test needing an extension skips through
+  `tests/php_ext.php_with("zip")`** (reason names it), never fails on a
+  bare php-cli. `tests/test_php_ext.py`.
 - **On a Mac running OnionPress, set
   `DOCKER_HOST=unix:///var/empty/no-docker-for-tests.sock`** so
   docker-backed tests skip instead of touching the live site.
@@ -275,6 +315,17 @@
 - **A new `onionpress` subcommand needs a row in `tests/test_cli_dispatch.py`**
   (the census fails otherwise; grouping commands go in `PARENTS`), and its
   handler a case in `tests/test_cli_commands.py` / `test_cli_edges.py`.
+- **e2e tiers after T0 start from `ready_node`** (`e2e/harness/scenario.
+  ensure_ready`: install, start, setup, each only if T0 has not), live in
+  `e2e/test_t<N>_<letter>_*.py` (run.sh's glob, name order: read-only
+  modules first), and keep their logic in `e2e/harness/` where the unit
+  suite reaches it; T1 (a)'s capability check imports
+  `tests/test_container_capabilities.py`'s census, never a copy.
+  `ScenarioTest` / `HardeningTest` in `tests/test_e2e_harness.py`.
+- **A linux-vm node runs the argv it is given**: `as-user.sh` hands it to
+  a login shell as `"$@"`, never through `sudo -i` (which escapes every
+  character but `$`, so `wp eval` PHP and `sh -c` scripts arrived
+  expanded). `NodeHelpersTest` in `tests/test_e2e_harness.py`.
 - The e2e suite's platforms are OS families, `macos` and `linux`
   (`e2e/harness/platforms.py`); the distro is a node fact. Linux-host gates
   use `HostFacts.debian_based` (`ID` or `ID_LIKE`), never `distro ==
@@ -367,8 +418,8 @@
   `config set KEY -`. `tests/test_cli_config.py`.
 - **One rule reads the config** (#404): the first `KEY=` line wins, the
   value is all after its first `=`, trimmed: `config.read_value` /
-  `read_config` and the launchers' `config_value` (identical in all three
-  scripts; never `grep | cut`). Writes are a temp file + rename under
+  `read_config` and the launchers' `config_value` (identical in both;
+  never `grep | cut`). Writes are a temp file + rename under
   `.config.lock`, one line per key. `tests/test_config_one_reader.py`.
 - The page's backup leaves out host secrets (`include_host_secrets=False`,
   config cut to `SAFE_CONFIG_KEYS`); no restore takes the token from a
@@ -448,6 +499,17 @@
   `onionpress …` subcommand run through the launcher; it imports none of
   `backup`, `hub_backup`, `updater`. A new menu action gets its subcommand
   first. `tests/test_menubar_actions.py`.
+- **Neither UI runs a program of its own** (#547) beyond
+  `UI_SUBPROCESS_ALLOWED` (desktop openers, the menubar's pid-file boot
+  time and relaunch, the tray's uninstall terminal): the bundle's
+  admin-group sharing is `updater.share_bundle_with_admins` (the staged
+  copy, and once per Mac daemon start), the host cloudflared check the
+  daemon's on both platforms (`host_cloudflared` in its state, shown via
+  `ui_client.host_cloudflared_notice`), the tray's Quit the Linux
+  launcher's `quit --leave-tray`. `TestTheMenubarRunsNoOperation` in
+  `tests/test_menubar_actions.py`, `TestTheTrayRunsNoOperation` and
+  `TestQuit` in `tests/test_launcher_dispatch_linux.py`,
+  `tests/test_host_cloudflared.py`.
 - **The menubar and the Linux tray are widgets of one client** (#526,
   `src/onionpress/ui_client.py`: stdlib + `confirm` + `launcher_ops`, so
   the menubar's docker-free import closure holds): both call the
@@ -475,6 +537,14 @@
   `AbandonProcessGroup`); `onionpress daemon start|stop|status|offline`.
   The launcher's `stop` runs `daemon offline` before stopping containers;
   `quit` runs `daemon stop` first.
+- **A Mac with no GUI session still gets its daemon** (#233, SSH only):
+  when launchctl refuses the agent, `daemon start` runs the plist's
+  program, environment and logs in a session of its own
+  (`daemon_client.start_detached`); `daemon status` says "without
+  launchd", `daemon stop` TERMs it. A Mac's `daemon serve` takes the data
+  dir's `daemon.lock` before opening a log, and exits 0 when another daemon
+  holds it (launchd leaves it down). Linux's unit takes no lock.
+  `TestNoGuiSession` in `tests/test_mac_daemon.py`.
 - **Labels are per data dir** (#505: launchd's gui domain is per user, and
   a second install on the account took the real daemon for its own):
   `daemon_client.data_dir_label` keeps `org.onionpress.daemon` /
@@ -490,6 +560,19 @@
   processes never write one RotatingLog.
 - `.setup_complete` is written by every completed setup path
   (`setup_logic.mark_setup_complete`). `tests/test_setup_complete_marker.py`.
+- **Ready is not set up**: the start brings Tor up before setup, so the
+  daemon writes `.setup_complete` only for an installed WordPress
+  (`_mark_setup_complete_once_installed`, asked on every ready pass), and
+  a UI's ready steps (the setup window's completion, the first run's
+  browser) wait for the install (`ui_client.ready_steps_due`). A first run
+  that timed out ends like a failed start, ticking no step.
+  `TestSetupCompleteNeedsAnInstalledWordPress` in `tests/test_mac_daemon.py`,
+  `TestReadySteps` in `tests/test_ui_client.py`.
+- **`start_agent` loads the agent again when launchd holds it for another
+  bundle** (`agent_loaded_program`: launchd reads a plist only at
+  bootstrap, and a kickstart of a deleted bundle's job never starts):
+  bootout, then bootstrap, only while it is not running.
+  `TestLaunchdAgent` in `tests/test_mac_daemon.py`.
 - Quit takes the site down unless `QUIT_KEEPS_SITE_RUNNING=yes`. Update and
   uninstall stop the daemon first (on both platforms).
 - **A key import or restore stops no daemon** (#407, as the Mac always
@@ -594,13 +677,28 @@
   live in `src/onionpress/app_commands.py`, shared by both platforms, never
   constructing `OnionPressCLI`. The browser never gets the login token.
   `tests/test_cli_app_commands.py`.
+- **`onionname set --rename-admin` renames the admin WordPress has, and
+  checks before it registers**: `setup_logic.rename_wp_user` takes the
+  user whose login is the old onionname, else the install's owner (user
+  1; the config's ONIONNAME is not always its login), and
+  `check_admin_rename` runs before anything is registered or recorded (a
+  rename that cannot be done changes nothing). `onionname release NAME`
+  gives a spare name back and refuses the site's own.
+  `TestRenameAdmin` in `tests/test_setup_through_the_cli.py`,
+  `TestOnionname` in `tests/test_cli_app_commands.py`.
 - **One open-logged-in implementation: `launcher_ops.open_onion`**
   (`open onion --json`, both UIs, #527): Tor Browser or an extension
   browser gets `login_target`'s file:// page, Brave the bare URL; a
   running Linux Tor Browser answers `{"paste_url"}`, a cold launch waits
   for firefox.real and sends the tab through `start-tor-browser`; a Mac
-  with none answers `no_browser`. `TestOpenOnion` in
+  with none answers `{"needs": "tor-browser"}`. `TestOpenOnion` in
   `tests/test_auto_login_off_argv.py`.
+- **`onionpress open` makes every choice of browser; the UIs launch
+  none** (#546): the Mac's choice is `browser.detect_best_browser` (the
+  menu title only names it), the first run's extension wait is
+  `--extension-wait`, the download page is `open get-tor-browser`. The
+  UIs keep the menu item, the install dialog and the install monitor.
+  `TestTheBrowserIsTheCLIs` in `tests/test_ui_client.py`.
 - **Each launcher's default case delegates to `onionpress.cli`**: a verb
   with no case of its own (`ensure-archive-s3-keys`, `check-for-update`)
   is the CLI's, and every verb the daemon, menubar, tray, `handle_action`,
@@ -632,6 +730,14 @@
   ends with the launcher's start and `onionheaven.reset_hub_state`. Each
   launcher's case is the delegation, `-y` confirming through
   `ONIONPRESS_CONFIRMED` / `--yes`. `tests/test_uninstall_linux.py`.
+- **A Mac uninstall moves OnionPress.app to the Trash, last, only when
+  nobody else uses it** (`uninstall.trash_app`): only the bundle the code
+  runs from, directly in `/Applications` or `~/Applications`; kept while
+  any other account (or another data folder of this one) has a
+  `~/.onionpress`, or a home cannot be looked into. Foundation's
+  `trashItemAtURL` (Put Back works), else a rename into `~/.Trash`; never
+  a write into the bundle. The answer's `app` is shown through
+  `ui_client.uninstall_app_line`. `tests/test_uninstall_trashes_app.py`.
 - **The launchers hold no verb of their own** (#529): `restore` is the
   CLI's pass-through (its argparse and `cli.read_backup_password` do the
   refusals), `scrub` is `scrub.run_scrub`'s platform cycle (the Mac's
@@ -667,6 +773,47 @@
   qlmanage renders into a private temp folder.
   `tests/test_creations_thumbnails.py`.
 
+## A Static Site Is the Host's to Publish (`onionpress site`)
+- An advanced feature with no setup step, menu item, Settings page field
+  or config key: nothing changes until `onionpress site publish DIR`
+  (`static_site.py`; docs/STATIC-SITES.md). The static site takes `/` and
+  the paths it holds; WordPress keeps `/wp-*`, `/<onionname>/` and the
+  rest (`onionpress-static-site.conf`, inert without a `current` link).
+- **The intake is the CLI, never WordPress**: no plugin, REST route or
+  request file publishes a site. `scan` checks the folder on the host
+  (plain files only, nothing followed, dot-names left out, no `wp-*` /
+  `index.php` / script extension, no top-level name of a WordPress site
+  or user; WordPress not answering is a refusal, not "no names") and the
+  files go in as www-data to the `onionpress-site-data` volume, which
+  only the wordpress service mounts. `onionname set` refuses a name the
+  live site would hide (`hidden_by_site`).
+- Published files are never run (PHP off, `AllowOverride None`) and are
+  sandboxed off WordPress's origin (CSP `sandbox` without
+  `allow-same-origin`) unless that publish said `--unsandboxed`.
+  `tests/test_static_site.py`, `tests/test_static_site_conf.py` (the
+  conf under Apache with the multisite .htaccess).
+- **The Wayback sweep archives its pages from the publish's list**:
+  `write_tar` ends with the HTML pages and each file's sha256, unpacked
+  as `pages.json` beside the generation (at most `MAX_WAYBACK_PAGES`);
+  the plugin reads the live generation's (`onionpress_wayback_static_pages`,
+  every entry held to its shape) and runs them through the one sweep
+  iteration, state in the network option `op_wayback_static_state`; an
+  unchanged page is not archived again. No second submit or poll path.
+  `tests/test_static_site_wayback.py`.
+- **A backup takes the static site only on the owner's word**:
+  `backup --static-site yes|no`; not said, `--check --json`'s
+  `static_site` has the UI ask (`BackupUI.ask_static_site`, worded once by
+  `ui_client.static_site_backup_question`), a terminal is asked, and a
+  run that can ask nobody takes it and says so. The copy is read as
+  www-data and staged as plain files (`backup.stage_static_site`,
+  metadata `static_site`); a restore publishes it through
+  `static_site.publish(restoring=True)` (every check on the folder; never
+  a failed restore, a WARNING instead). **Never through WordPress**: the
+  page's backup is `include_static_site=False` and its restore
+  `static_site_too=False`. `TestBackup` in `tests/test_static_site.py`,
+  `TestCmdBackupStaticSite` in `tests/test_cli_commands.py`,
+  `TestPlanBackup` in `tests/test_ui_client.py`.
+
 ## Follow Requests Stay Off the Container Network
 - **Never call `wp_remote_*`/`fetch_feed` directly for a follow**: use
   `onionpress_follow_remote_get/_head/_fetch_feed` (URL shape check, no DNS
@@ -693,6 +840,16 @@
   from bodies (Twitter, Bluesky, Mastodon, blog). The census holds every
   `post_title` / `post_excerpt` to the helper (an attachment's
   `sanitize_title` aside); a new importer's titles go through it.
+
+## The Importers Share One Transport (issue #409)
+- **No importer has curl of its own**: every fetch is
+  `onionpress_social_tor_get` / `_fetch_file` (`onionpress-social-archive.php`:
+  socks5h through onionheaven, http(s) only, redirects included), every
+  `_source_id` lookup `onionpress_social_find_post_by_source_id`, every
+  download into uploads `onionpress_social_sideload_url` (the type check)
+  over `onionpress_social_store_upload` (whose only other caller, Twitter,
+  checks each name). `tests/test_social_importer_shared_helpers.py`,
+  `tests/test_uploads_no_php.py`.
 
 ## Importer ZIP Uploads Are Held to Limits (issue #473)
 - The Twitter and Reddit importers take a ZIP from any site administrator
@@ -726,6 +883,10 @@
   locked, time-budgeted, backs off and keeps a failing follow's items.
   wp-cron's loopback goes to `http://localhost/`.
   `tests/test_blogroll_refresh.py`.
+- **A "run it now" kick is `spawn_cron()`** (#409; the importers'
+  `onionpress_social_run_now`), whose loopback that filter sends to
+  localhost: no PHP names `wp-cron.php` in code (`site_url()` is the
+  request's host). `tests/test_cron_kicks_reach_localhost.py`.
 
 ## WordPress Resolves No Name Outside Docker
 - A DNS lookup in the wordpress container is a leak. onionpress-tor-proxy
@@ -750,8 +911,9 @@
   unless-stopped` under autoheal: every start brings it up on every node.
   **No launcher watcher for it** (the Linux 30 s poll forked from every CLI
   run outlived it, one orphan per `restart`/`setup`, each with its parent's
-  argv in ps); web-server.py's activation flag is read by nothing on the
-  host. `tests/test_start_sequence.py`, `tests/test_start_post_up.py`.
+  argv in ps); web-server.py writes no activation flag (nothing read it).
+  `tests/test_start_sequence.py`, `tests/test_start_post_up.py`,
+  `tests/test_onionheaven_hub_admission.py`.
 
 ## The Docker Socket Stays Out of onionheaven
 - Only `autoheal-proxy` and `onionheaven-farm` mount the socket (`:ro`,
@@ -762,8 +924,12 @@
 
 ## A Plain Node's Address Carries No Hub API (issue #393)
 - Port 8083 (web-server.py) is mapped onto the onion address only when
-  `hub_api_exposed()` (hub or OnionHome). socat listeners are
-  `-T 30 … max-children=64`. `tests/test_tor_node_surface.py`.
+  `hub_api_exposed()` (hub or OnionHome). **The image serves no HTTP from
+  shell**: the healthcheck (web-server.py's `HealthcheckHandler`,
+  127.0.0.1:8081, a plain 200 that asks WordPress nothing) and the redirect
+  (`onionheaven-redirect.py`) are `http_listener.ServiceHandler`s, at most
+  `SERVICE_CONNECTIONS` (64) each, `IDLE_TIMEOUT` 30 s.
+  `tests/test_tor_node_surface.py`, `tests/test_takeover_page_escaping.py`.
 - **do_POST checks every body's length before a handler runs** (digits
   only, the path's limit, no chunked); bodies are read under a deadline,
   at most `MAX_CONNECTIONS` connections (#461). Handlers read only via
@@ -909,6 +1075,11 @@
 - **App state stays in `~/.onionpress/`**, never `~/Library/Application
   Support/` (spaces and the 104-char socket limit break Colima/Docker).
 - New VMs get a 20 GiB disk (`VM_DISK`, 100 for a hub; fixed at creation).
+- **One VM start: the launcher's `start_vm`** (its `start`, and `start-vm`
+  for the app bundle's `launcher.sh`, which starts the MenubarApp, runs
+  `start-vm` while the icon is gray, and runs no Colima of its own, #545).
+  `tests/test_app_entry_script.py`, `TestStartVm` in
+  `tests/test_launcher_dispatch_mac.py`.
 - **`$COLIMA_HOME` must exist before anything runs Colima** (else Colima
   silently uses `~/.colima`). `tests/test_colima_home_before_first_start.py`.
 
@@ -1014,14 +1185,26 @@
 - **A v3 address is derived only by `onion_auth.derive_onion_address`; an
   onion key's OpenSSH PEM is read, built and checked only by
   `onion_keys`** (source in `src/onionpress/`, copied into the tor image by
-  the same script). No second parser or derivation in web-server.py,
-  key-convert.py, tor-watchdog.py or key_manager.py. `tests/test_onion_keys.py`.
+  the same script), **and C Tor's `hs_ed25519_*` files only by its
+  `parse_ctor_secret` / `parse_ctor_public` / `build_ctor`**. No second
+  parser or derivation in web-server.py, key-convert.py, tor-watchdog.py,
+  onionnames.py or key_manager.py (a `hostname` is decoded by
+  `onion_auth.decode_onion_address`, checksum checked). `tests/test_onion_keys.py`.
+- **`tor_control.py` is the image's one Tor control-port client** (cookie
+  auth, whole replies): the watchdog, the queue manager, the takeover
+  worker and the farm's `bootstrap-phase` / `onions-detached` verbs use
+  it. Every takeover and release in a worker goes through its queue
+  manager (no tor-manager script). `tests/test_tor_control.py`.
 - A verified request is accepted once (`note_signed_request`, replay →
   403). `tests/test_hub_signature_verification.py`.
 
 ## Inside a Takeover Worker
 - The queue manager socket is 0600 from bind(); every client is root.
   `healthcheck_address` is fetched only if it is one v3 address.
+  `tests/test_takeover_worker_hardening.py`.
+- **No audit releases a takeover** (#455): an answer at the healthcheck
+  address is unsigned, so it is only logged (`unsigned_answer`); the one
+  release is the site's own signed `/online`. `AuditNeverReleasesTest` in
   `tests/test_takeover_worker_hardening.py`.
 
 ## OnionHome Name Registry Volume
@@ -1254,7 +1437,10 @@
   their own data dir, VM and containers. Extra users offset host ports by
   +10000 each (18080/19050/19077…); container-internal ports never.
 - **Detect ports with a socket bind test, never `lsof`** (it sees only the
-  current user's processes). **`ports.resolve_at_start` is the one rule**
+  current user's processes). The one probe is `ports._port_is_free`:
+  SO_REUSEADDR, on 127.0.0.1 and 0.0.0.0, so a stopped listener's
+  TIME_WAIT sockets are not a holder (`TestThePortProbe` in
+  `tests/test_launcher_env.py`). **`ports.resolve_at_start` is the one rule**
   (#405): a preset `ONIONPRESS_PORT_OFFSET` as it is (#507: a bind probe
   beside this install's own running stack moved a restore to the next
   offset), else the previous instance's port waited for
@@ -1303,9 +1489,35 @@
   `_setup_post_same_origin` also needs `Sec-Fetch-Site: same-origin` when
   it is sent. Absolute-form responses get no CSP: that page is the
   onion's own origin.
-- Fallback pages only link the Wayback Machine, never redirect. Not
-  live-tested on a Mac; the native host likely does not start from a
-  py2app build.
+- **An onion site's `Location` and `Set-Cookie` reach the browser, and its
+  cookies go back** (#323 item 3, auto-login): `onion-forward.php` follows
+  no redirect and hands both back; `redirect_target` keeps only a v3 onion
+  over http(s), as absolute `http://` (forward form) or the tokened
+  `/proxy/` path, else a 3xx is a 502, never followed. The one hop the
+  proxy follows itself is a site's redirect to its own https URL
+  (`same_host_https`, at most `HTTPS_HOPS`): the proxy carries no https,
+  so the browser would be sent back to the URL that redirected. Forward
+  form: cookies
+  pass unchanged (the browser scopes them to the onion). `/proxy/` form:
+  `proxied_set_cookie` prefixes the name per host, puts Path under
+  `/proxy/<token>/<host>`, drops Domain/Secure, `SameSite=Lax`; only that
+  host's prefixed cookies go back (`proxied_request_cookies`). Nothing with
+  a cookie is cached either way. `TestCookiesAndRedirects` in
+  `tests/test_browser_extension.py`.
+- Fallback pages only link the Wayback Machine, never redirect.
+- **The native messaging host in a built app is
+  `Contents/MacOS/native-messaging-host`** (`app/MacOS/`, copied by
+  `build-dmg-simple.sh` and `rebuild-menubar.sh`): it runs
+  `onionpress.native_messaging_host` on the MenubarApp's Python with the
+  launcher's `bundled_python` environment. The manifests never name the
+  package's `.py` inside a bundle (no Python on a Mac runs it); a bundle
+  without the wrapper gets no manifests. Not live-tested on a Mac.
+  `tests/test_native_host_bundle.py`.
+- **Chrome's manifest names one extension ID, never a wildcard** (Chrome
+  allows none in `allowed_origins`): `extension/manifest.json`'s `key`
+  fixes the ID, `install_native_messaging.CHROME_EXTENSION_ID` is the ID
+  that key gives. Only the public key is kept. `TestChromeExtensionId` in
+  `tests/test_install_native_messaging.py`.
 
 ## Cloudflare Tunnel Runs on Both Platforms (issue #352)
 - `CLOUDFLARE_TUNNEL_TOKEN` adds `docker-compose.cloudflare.yml`.

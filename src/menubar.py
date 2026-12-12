@@ -50,6 +50,7 @@ try:
 except ImportError:
     setup_window = None
 from onionpress.platform import resolve_paths
+from onionpress.log_merge import MergedTail
 from onionpress import config as op_config
 from onionpress.ports import PortAttributes, port_environ
 from onionpress.ui_helpers import (
@@ -68,6 +69,10 @@ from onionpress import redact
 from onionpress import ui_client
 from onionpress import splash_tips
 
+
+# A first run's browser may be one with the OnionPress extension, started
+# with the app: `open onion --extension-wait` gives it this long to check in.
+FIRST_RUN_EXTENSION_WAIT = 5
 
 
 class _MacBackupUI(ui_client.BackupUI):
@@ -125,6 +130,14 @@ class _MacBackupUI(ui_client.BackupUI):
                         message="The password is required.")
             return None
         return username, password
+
+    def ask_static_site(self, facts):
+        choice = self.app.show_native_alert(
+            "Include the Static Site?",
+            ui_client.static_site_backup_question(facts) + "\n\n"
+            + ui_client.STATIC_SITE_BACKUP_DETAIL,
+            buttons=["Include", "Leave Out", "Cancel"], default_button=0, cancel_button=2)
+        return {0: True, 1: False}.get(choice)
 
     def choose_output(self, facts):
         panel = AppKit.NSSavePanel.savePanel()
@@ -303,8 +316,9 @@ class OnionPressApp(PortAttributes, rumps.App):
         self.colima_home = os.path.join(self.app_support, "colima")
         self.info_plist = os.path.join(self.contents_dir, "Info.plist")
         self.logs_dir = os.path.join(self.app_support, "logs")
-        # This process's own log (menubar-YYYY-MM-DD-NNN.log). onionpress.log
-        # is the daemon's, which runs the loops; View Logs opens both.
+        # This process's own log (menubar-YYYY-MM-DD-NNN.log). The loops'
+        # log is the daemon's and a start's the launcher's; View Logs
+        # shows them all as one (onionpress.log_merge).
         self._menubar_log = RotatingLog(
             self.logs_dir, "menubar",
             scrub_fn=redact.make_scrub_fn(self.app_support, scrub_ips=False))
@@ -368,7 +382,7 @@ class OnionPressApp(PortAttributes, rumps.App):
         self.icon = self.icon_stopped
 
         # Set version to placeholder (will be updated in background)
-        self.version = "2.6.1"
+        self.version = "2.7.0"
 
         # The environment of this process's children: the launcher (which
         # sets its own) runs the bundled docker against this install's VM.
@@ -400,6 +414,7 @@ class OnionPressApp(PortAttributes, rumps.App):
         self._collision_handled = None
         self._settings_error_shown = ""
         self._port_conflict_shown = False
+        self._host_cloudflared_shown = False
         last_state = op_daemon.read_state(self.app_support) or {}
         _offset = os.environ.get("ONIONPRESS_PORT_OFFSET")
         if _offset is None:
@@ -425,9 +440,6 @@ class OnionPressApp(PortAttributes, rumps.App):
             self.version = self.get_version()
             self.log(f"Version: {self.version}")
 
-            # Multi-user: ensure app bundle is group-writable so either user can update
-            self._fix_app_bundle_permissions()
-
             # Update browser menu title after checking filesystem
             self.update_browser_menu_title()
 
@@ -448,8 +460,6 @@ class OnionPressApp(PortAttributes, rumps.App):
             if self.read_config_value("CLOUDFLARE_TUNNEL_TOKEN"):
                 self.cloudflare_tunnel_enabled = True
                 self.log("Cloudflare Tunnel configured")
-                # Detect host-level cloudflared that would conflict with container
-                self._check_host_cloudflared()
 
         # Start background initialization
         threading.Thread(target=background_init, daemon=True).start()
@@ -479,6 +489,7 @@ class OnionPressApp(PortAttributes, rumps.App):
         self.setup_alert = None  # Reference to NSAlert for programmatic dismissal
         self.monitoring_tor_install = False  # Track if we're monitoring for Tor Browser installation
         self._wp_installed = None  # None = unknown, True/False = checked (the daemon's)
+        self._ready_waits_for_install = False
         self._last_bootstrap_pct = 0       # Last observed Tor bootstrap percentage
         self.healthcheck_address = None    # Healthcheck .onion address
         # True if this instance is the OnionHeaven hub. Identity, so it is
@@ -680,7 +691,18 @@ class OnionPressApp(PortAttributes, rumps.App):
             elif pct > 0:
                 self.update_splash_status(f"Tor bootstrap: {pct}%")
 
-        if self.is_ready and not was_ready:
+        # Ready is the onion service answering, which the start arranges
+        # before setup: a WordPress that is not installed yet gets no
+        # completed setup window and no browser (its only page there is
+        # the installer, refused to every Tor visitor). The ready steps
+        # wait for the install instead (ui_client.ready_steps_due).
+        run_ready, waiting = ui_client.ready_steps_due(
+            self.is_ready, was_ready, self._ready_waits_for_install, self._wp_installed)
+        if waiting and not self._ready_waits_for_install:
+            self.log("Onion service reachable, but WordPress is not installed: "
+                     "not opening the browser until setup has run")
+        self._ready_waits_for_install = waiting
+        if run_ready:
             self._on_ready()
         if was_running and not self.is_running:
             # Only dismiss the setup dialog when actually stopping (not during startup)
@@ -713,6 +735,15 @@ class OnionPressApp(PortAttributes, rumps.App):
             self._collision_handled = collision
             threading.Thread(target=self._resolve_onionname_collision,
                              args=(collision,), daemon=True).start()
+
+        # A host cloudflared on the same tunnel: the daemon's check
+        # (onionpress.host_cloudflared), shown once while it lasts.
+        notice = ui_client.host_cloudflared_notice(state, "macos")
+        if notice and not self._host_cloudflared_shown:
+            self._host_cloudflared_shown = True
+            self.show_native_alert(notice.title, notice.body, style="warning")
+        elif state.get("host_cloudflared") is False:
+            self._host_cloudflared_shown = False
 
         error = state.get("settings_page_error") or ""
         if error and error != self._settings_error_shown:
@@ -981,7 +1012,7 @@ class OnionPressApp(PortAttributes, rumps.App):
     def openLogFile_(self, sender):
         """Action handler for View Log button — open in built-in log viewer"""
         try:
-            _LogViewerWindow.show_for_file(self.log_file, "OnionPress Log")
+            self.view_logs(None)
         except Exception as e:
             self.log(f"Error opening log file: {e}")
 
@@ -1180,40 +1211,6 @@ class OnionPressApp(PortAttributes, rumps.App):
 
 
 
-    def _check_host_cloudflared(self):
-        """Warn if a host-level cloudflared is running outside Docker.
-
-        When OnionPress runs cloudflared inside a container, a second
-        host-level cloudflared (e.g. installed via Homebrew) using the
-        same tunnel token causes intermittent 502 errors — the host
-        connector can't resolve the Docker-internal 'wordpress' hostname.
-        """
-        try:
-            result = subprocess.run(
-                ["pgrep", "-u", "root", "-f", "cloudflared.*tunnel.*run"],
-                capture_output=True, text=True, timeout=5
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                self.log("WARNING: Host-level cloudflared detected — this causes intermittent 502 errors")
-                _main_thread(lambda: self.show_native_alert(
-                    "Host cloudflared Conflicts with OnionPress",
-                    "A system-level cloudflared service is running on this Mac "
-                    "(likely installed via Homebrew).\n\n"
-                    "OnionPress runs its own cloudflared inside Docker. Having both "
-                    "causes intermittent 502 errors — about half of visitors will "
-                    "see an error page.\n\n"
-                    "To fix, run in Terminal:\n"
-                    "  sudo cloudflared service uninstall\n"
-                    "  brew uninstall cloudflared\n\n"
-                    "Then restart OnionPress.",
-                    style="warning"
-                ))
-        except Exception as e:
-            self.log(f"Host cloudflared check failed: {e}")
-
-
-
-
     def _register_reopen_notification(self):
         """Listen for distributed notification from Swift launcher wrapper.
 
@@ -1270,13 +1267,17 @@ class OnionPressApp(PortAttributes, rumps.App):
         never a command line)."""
         self.launcher.run_async("open", "site")
 
-    def _open_onion(self):
-        """`onionpress open onion --json` (the CLI's open_onion, the one
-        implementation, issue #527): Tor Browser, a browser whose extension
-        is connected, Brave (not logged in), or the install dialog."""
-        rc, answer, out, err = self.launcher.run_json("open", "onion", "--json", timeout=60)
+    def _open_onion(self, extension_wait=0):
+        """`onionpress open onion --json` (the CLI's open_onion makes every
+        choice, issues #527, #546): Tor Browser, a browser whose extension
+        is connected, Brave (not logged in), or `needs: tor-browser`, which
+        is the install dialog. *extension_wait*: seconds the CLI gives an
+        extension to check in without Tor Browser (the first run)."""
+        wait = ["--extension-wait", str(extension_wait)] if extension_wait else []
+        rc, answer, out, err = self.launcher.run_json("open", "onion", "--json", *wait,
+                                                      timeout=60 + extension_wait)
         answer = answer or {}
-        if answer.get("no_browser"):
+        if answer.get("needs") == "tor-browser":
             self.dismiss_setup_dialog()
             self.dismiss_launch_splash()
             self.show_browser_install_dialog()
@@ -1292,15 +1293,6 @@ class OnionPressApp(PortAttributes, rumps.App):
             "Tor Browser",
             op_browser.TOR_BROWSER_PATH,
             "Contents/MacOS/firefox",
-            lambda url: self._open_onion(),
-        )
-
-    def monitor_brave_install(self):
-        """Monitor for Brave Browser installation and offer to open site when detected."""
-        self._monitor_browser_install(
-            "Brave Browser",
-            op_browser.BRAVE_BROWSER_PATH,
-            "Contents/MacOS/Brave Browser",
             lambda url: self._open_onion(),
         )
 
@@ -1341,15 +1333,9 @@ class OnionPressApp(PortAttributes, rumps.App):
 
         threading.Thread(target=_check, daemon=True).start()
 
-    # Browsers we trust for open -a / osascript activate
-    ALLOWED_BROWSERS = op_browser.ALLOWED_BROWSERS
-
-    def extension_connected_recently(self):
-        """Check if a browser extension is actively connected right now."""
-        return op_browser.extension_connected_recently(self.app_support)
-
     def update_browser_menu_title(self):
-        """Update the browser menu item title based on which browser is available."""
+        """Name the browser `open onion` would choose (browser.browser_menu_title
+        over detect_best_browser, the CLI's own choice)."""
         self.browser_menu_item.title = op_browser.browser_menu_title(self.app_support)
 
     def open_tor_browser(self, _):
@@ -1372,7 +1358,7 @@ class OnionPressApp(PortAttributes, rumps.App):
                 style="informational"
             )
             if button_index == 0:
-                subprocess.run(["open", "https://www.torproject.org/download/"])
+                self.launcher.run_async("open", "get-tor-browser")
                 self.monitor_tor_browser_install()
         except Exception as e:
             self.log(f"Browser dialog failed: {e}")
@@ -1404,23 +1390,11 @@ class OnionPressApp(PortAttributes, rumps.App):
             self.log("WARNING: Onion service not reachable after 90s, opening browser anyway")
 
         if self.onion_address and self.onion_address not in ["Starting...", "Not running", "Generating address..."]:
-            if not op_browser.is_tor_browser_installed():
-                # An extension browser gets the address once its extension
-                # talks to the daemon's onion proxy: give it the chance.
-                self._wait_for_state(lambda s: s.get("proxy_running"), 15)
-                ext_browser = None
-                for i in range(5):
-                    ext_browser = self.extension_connected_recently()
-                    if ext_browser:
-                        break
-                    self.log(f"Waiting for extension registration... ({i+1}/5)")
-                    time.sleep(1)
-                if ext_browser:
-                    self.log(f"Starting {ext_browser} for its extension")
-                    subprocess.run(["open", "-a", ext_browser])
-                    if not op_browser.wait_for_extension_active(self.app_support):
-                        self.log("Extension did not poll within 30s, opening .onion URL anyway")
-            self._open_onion()
+            # An extension browser is chosen once its extension talks to the
+            # daemon's onion proxy: the proxy up, then the CLI waits for it
+            # (only when Tor Browser is not installed).
+            self._wait_for_state(lambda s: s.get("proxy_running"), 15)
+            self._open_onion(extension_wait=FIRST_RUN_EXTENSION_WAIT)
 
     def check_address_prefix_change(self):
         """No-op: the vanity prefix is chosen once at install (welcome
@@ -1735,14 +1709,23 @@ class OnionPressApp(PortAttributes, rumps.App):
         total_images = len(images_found)
         setup_start = time.time()
         setup_timeout = 600  # 10 minute max
+        timed_out = False
 
         while not launcher_done.is_set() or not step4_done:
             # Check for timeout
             if time.time() - setup_start > setup_timeout:
+                timed_out = True
                 if sw:
                     sw.set_status("Setup timed out — check log for details")
                     sw.add_log("ERROR: Setup timed out after 10 minutes")
                 self.log("First-time setup timed out after 10 minutes")
+                if not self._state_fresh:
+                    # The milestones are the daemon's state: without it
+                    # nothing here could advance, whatever the start did.
+                    self.log("First-time setup: the OnionPress daemon never reported "
+                             "(see the `daemon:` lines in onionpress.log)")
+                    if sw:
+                        sw.add_log("ERROR: The OnionPress background service did not start")
                 break
 
             # Check for launcher failure
@@ -1836,9 +1819,18 @@ class OnionPressApp(PortAttributes, rumps.App):
 
             time.sleep(3)
 
+        # A setup that timed out or failed ends here, with its message in
+        # the window: no step it never reached is ticked, and WordPress is
+        # not installed unless step 4 ran. The daemon leaves .setup_complete
+        # unwritten for an uninstalled WordPress, so the next launch shows
+        # the setup window again.
+        if timed_out or launcher_failed[0]:
+            self.update_menu()
+            return
+
         # If launcher succeeded but we missed some steps (e.g. fast cached restart),
         # mark them complete
-        if not launcher_failed[0] and sw:
+        if sw:
             if not step1_done:
                 sw.complete_step(1)
             if not step2_done:
@@ -2109,49 +2101,6 @@ class OnionPressApp(PortAttributes, rumps.App):
         return restored_addr
 
 
-    def _fix_app_bundle_permissions(self):
-        """Make app bundle group-writable so any admin user can update it.
-
-        On multi-user Macs, /Applications/OnionPress.app is owned by whoever
-        installed it.  The other user can't replace the bundle on update.
-        Fix: set group to 'admin' and add group-write, which is safe because
-        only admin-group users can write, and all interactive macOS users are
-        typically in admin.
-        """
-        try:
-            app_path = os.path.dirname(self.contents_dir)  # /Applications/OnionPress.app
-            if not app_path.startswith("/Applications"):
-                return  # Only fix apps in /Applications
-
-            import stat
-            st = os.stat(app_path)
-            # Check if group-writable already
-            if st.st_mode & stat.S_IWGRP:
-                return
-
-            import grp
-            try:
-                admin_gid = grp.getgrnam("admin").gr_gid
-            except KeyError:
-                return  # No admin group (unusual)
-
-            # Only attempt if we own the app bundle
-            if st.st_uid != os.getuid():
-                return
-
-            self.log("Multi-user: fixing app bundle permissions (adding group-write for admin)")
-            subprocess.run(
-                ["chmod", "-R", "g+w", app_path],
-                capture_output=True, timeout=30
-            )
-            subprocess.run(
-                ["chgrp", "-R", "admin", app_path],
-                capture_output=True, timeout=30
-            )
-            self.log("Multi-user: app bundle permissions updated")
-        except Exception as e:
-            self.log(f"Multi-user: could not fix app bundle permissions: {e}")
-
     @rumps.clicked("Check for Updates...")
     def check_for_updates(self, _):
         """Check GitHub for newer versions (`onionpress update --check
@@ -2297,67 +2246,6 @@ class OnionPressApp(PortAttributes, rumps.App):
 
         # Full quit — stops containers, VM, and relaunches with new images
         self.quit_app(None)
-
-    def show_setup_dialog(self):
-        """Show a persistent setup dialog during first run that stays until service is ready"""
-        try:
-            # Dismiss any existing dialog first
-            self.dismiss_setup_dialog()
-
-            # Create and show dialog on main thread, storing reference for programmatic dismissal
-            def create_and_show():
-                try:
-                    alert = AppKit.NSAlert.alloc().init()
-                    alert.setMessageText_("OnionPress Setup")
-                    alert.setInformativeText_("Setting up OnionPress for first use...\n\n• Downloading container images\n• Configuring Tor onion service\n• Starting WordPress\n\nThis may take 2-5 minutes depending on your internet speed.\n\nThis window will close automatically to set up your WordPress.")
-                    alert.setAlertStyle_(AppKit.NSAlertStyleInformational)
-
-                    btn_dismiss = alert.addButtonWithTitle_("Dismiss")
-                    btn_dismiss.setKeyEquivalent_("\r")
-                    btn_cancel = alert.addButtonWithTitle_("Cancel Setup")
-                    btn_cancel.setKeyEquivalent_("\x1b")
-
-                    # Set app icon
-                    icon_path = os.path.join(self.resources_dir, "app-icon.png")
-                    if os.path.exists(icon_path):
-                        icon = AppKit.NSImage.alloc().initWithContentsOfFile_(icon_path)
-                        if icon:
-                            alert.setIcon_(icon)
-
-                    # Store reference so dismiss_setup_dialog can close it
-                    self.setup_alert = alert
-
-                    # runModal blocks until button click or abortModal
-                    response = alert.runModal()
-
-                    # Close the alert window
-                    alert.window().close()
-                    self.setup_alert = None
-
-                    # NSModalResponseAbort = -1001 (from abortModal call)
-                    if response == AppKit.NSModalResponseAbort:
-                        self.log("Setup dialog auto-dismissed (service ready)")
-                    else:
-                        button_index = response - 1000
-                        if button_index == 1:
-                            self.log("User cancelled setup - stopping services")
-                            self.launcher.run("stop", timeout=30)
-                        elif button_index == 0:
-                            self.log("User dismissed setup dialog")
-
-                    self.setup_dialog_showing = False
-                except Exception as e:
-                    self.log(f"Error in setup dialog: {e}")
-                    self.setup_dialog_showing = False
-                    self.setup_alert = None
-
-            self.setup_dialog_showing = True
-            _main_thread(create_and_show)
-            self.log("Setup dialog shown (native NSAlert)")
-        except Exception as e:
-            self.log(f"Error showing setup dialog: {e}")
-            self.setup_dialog_showing = False
-            self.log("Setup dialog fallback - dialog failed to show")
 
     def dismiss_setup_dialog(self):
         """Dismiss the setup dialog if it's showing (native NSAlert)"""
@@ -2510,10 +2398,13 @@ class OnionPressApp(PortAttributes, rumps.App):
                     hub_notice = ("\n\n" + hub_notice + " Ask the hub's "
                                   "operator to remove it if you need it gone.")
                 # Use show_native_alert which already handles main thread
+                # The CLI moved the app to the Trash unless another
+                # account still uses it (uninstall.trash_app).
+                app_line = ui_client.uninstall_app_line(ans.get("app") or {"kept": ""})
                 self.show_native_alert(
                     title="Uninstall Complete",
                     message=("OnionPress has been uninstalled." + hub_notice +
-                             "\n\nFinal step: Move OnionPress.app to the Trash.\n\nClick OK to quit."),
+                             f"\n\n{app_line}\n\nClick OK to quit."),
                     buttons=["OK"]
                 )
                 rumps.quit_application()
@@ -2759,23 +2650,14 @@ class OnionPressApp(PortAttributes, rumps.App):
 
     @rumps.clicked("View Logs")
     def view_logs(self, _):
-        """Open logs in built-in log viewer"""
-        # The daemon's log (the loops), this process's, and the launcher's
-        # flat file (every ERROR from start_containers lives there).
-        daemon_log = current_log_path(self.logs_dir, "onionpress")
-        launcher_log = os.path.join(self.app_support, "onionpress.log")
-        opened = False
-        if daemon_log and os.path.exists(daemon_log):
-            _LogViewerWindow.show_for_file(daemon_log, "OnionPress Log")
-            opened = True
-        if os.path.exists(launcher_log):
-            _LogViewerWindow.show_for_file(launcher_log, "Launcher Log (onionpress start)")
-            opened = True
-        if os.path.exists(self.log_file):
-            _LogViewerWindow.show_for_file(self.log_file, "Menu Bar Log")
-            opened = True
-        if not opened:
-            rumps.alert("No logs available yet")
+        """Open the logs in the built-in log viewer: one window holding
+        every OnionPress log (log_merge: the daemon's loops, the
+        launcher's onionpress.log with every start's ERROR, this
+        process's, the app entry script's), each line tagged with its
+        source, in time order. A reason used to be in another window than
+        the line that pointed at it."""
+        _LogViewerWindow.show_merged(
+            MergedTail(self.app_support, "macos"), "OnionPress Logs")
 
     @rumps.clicked("Quit")
     def quit_app(self, _):

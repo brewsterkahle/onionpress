@@ -131,8 +131,14 @@ class TestIconRecipe(unittest.TestCase):
     @unittest.skipUnless(shutil.which("magick") or shutil.which("convert"),
                          "ImageMagick not available")
     def test_menubar_icons_regenerate_to_the_committed_pixels(self):
-        """Runs the real recipe. running and starting must be pixel-identical;
-        stopped may differ by ImageMagick rounding but nothing more.
+        """Runs the real recipe. Each icon must come out PIXEL-IDENTICAL or
+        EQUIVALENT: the recipe's own bound for ImageMagick's rounding, at
+        most 4 pixels differing by at most 0.01 of a channel (under 3/255,
+        nothing an eye sees). Which icons round, and by how much, moves
+        with the ImageMagick version (7.1.2-36 renders `running` 1/255 off
+        in part of one pixel, where the measured version was exact), so no
+        icon is held to exact pixels; a wrong recipe is DIFFERS by hundreds
+        of pixels and still fails.
         """
         result = subprocess.run(
             ["bash", os.path.join(PROJECT_ROOT, self.SCRIPT), "--verify", "--menubar"],
@@ -140,13 +146,19 @@ class TestIconRecipe(unittest.TestCase):
         )
         self.assertEqual(0, result.returncode,
                          f"--verify --menubar failed:\n{result.stdout}\n{result.stderr}")
-        for name in ("menubar-icon-running.png", "menubar-icon-starting.png"):
+        for name in ("menubar-icon-running.png", "menubar-icon-starting.png",
+                     "menubar-icon-stopped.png"):
             with self.subTest(name=name):
-                self.assertRegex(result.stdout, rf"PIXEL-IDENTICAL\s+app/Resources/{name}",
-                                 result.stdout)
-        self.assertRegex(result.stdout,
-                         r"(PIXEL-IDENTICAL|EQUIVALENT)\s+app/Resources/menubar-icon-stopped\.png",
-                         result.stdout)
+                self.assertRegex(
+                    result.stdout,
+                    rf"(PIXEL-IDENTICAL|EQUIVALENT)\s+app/Resources/{re.escape(name)}",
+                    result.stdout)
+
+    def test_equivalent_stays_a_rounding_bound(self):
+        """The tolerance the test above leans on is the script's: it must
+        not be widened into accepting a different picture."""
+        script = _code(self.SCRIPT)
+        self.assertIn("a<=4 && p<=0.01", script)
 
 
 class TestExtensionRecipe(unittest.TestCase):

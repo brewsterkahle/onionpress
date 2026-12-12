@@ -29,6 +29,7 @@ clearnet dmesg capture and the browser extension's proxy. The files:
                                     ports, the pending question),
                                     rewritten atomically on every change
   ~/.onionpress/daemon.pid          this process
+  ~/.onionpress/daemon.lock         held by a Mac's daemon (one per data dir)
   status.json in the volume         as before, for the WordPress pages
   ~/.onionpress/onion_address       the cached address, as before
 
@@ -83,6 +84,8 @@ from . import ports
 from . import redact
 from . import status_writer
 from . import thumbnails
+from . import host_cloudflared
+from . import updater
 from .docker import Docker
 from .platform import OS, detect_os
 from .health import (
@@ -105,6 +108,7 @@ from .system_metrics import host_metrics, container_metrics
 # tests have always found it.
 from .daemon_client import (  # noqa: F401
     AGENT_LABEL,
+    LOCK_FILENAME,
     OFFLINE_ACK_MARKER,
     ONIONNAME_RETRY_MARKER,
     PID_FILENAME,
@@ -114,11 +118,13 @@ from .daemon_client import (  # noqa: F401
     STATE_FILENAME,
     _gui_domain,
     _launchctl,
+    acquire_daemon_lock,
     agent_label,
     agent_loaded_pid,
     agent_plist,
     agent_plist_path,
     agent_status,
+    daemon_lock_held,
     daemon_pid,
     data_dir_label,
     default_data_dir,
@@ -130,6 +136,7 @@ from .daemon_client import (  # noqa: F401
     remove_agent,
     request_offline,
     start_agent,
+    start_detached,
     state_is_fresh,
     state_path,
     stop_agent,
@@ -166,7 +173,22 @@ def run_daemon_command(sub, paths, log, *, launcher_script="", json_output=False
     out = out or sys.stdout
     sub = sub or "serve"
     if sub == "serve":
-        Daemon(paths, version=version, launcher_script=launcher_script).run()
+        # A Mac's daemon holds the data dir's serve lock (issue #233): a
+        # launchd start and one started without launchd never both run.
+        # A loser exits 0, which launchd's KeepAlive leaves down.
+        lock = None
+        if detect_os() != OS.LINUX:
+            os.makedirs(paths.data_dir, mode=0o700, exist_ok=True)
+            lock = acquire_daemon_lock(paths.data_dir)
+            if lock is None:
+                log(f"daemon: another daemon (pid {daemon_pid(paths.data_dir) or '?'}) "
+                    f"serves {paths.data_dir}; not starting a second")
+                return 0
+        try:
+            Daemon(paths, version=version, launcher_script=launcher_script).run()
+        finally:
+            if lock is not None:
+                os.close(lock)
         return 0
     if sub == "start":
         ok = start_agent(launcher_script, paths.data_dir, log,
@@ -187,6 +209,8 @@ def run_daemon_command(sub, paths, log, *, launcher_script="", json_output=False
             print(op_confirm.dumps(doc), file=out)
         else:
             running = f"running (pid {doc['pid']})" if doc.get("pid") else "not running"
+            if doc.get("without_launchd"):
+                running = f"running without launchd (pid {doc['pid']})"
             print(f"OnionPress daemon: {running}; agent "
                   f"{'loaded' if doc['loaded'] else 'not loaded'}; state "
                   f"{'fresh' if doc['state_fresh'] else 'stale or missing'}"
@@ -302,6 +326,7 @@ class Daemon(PortAttributes):
         self.proxy_server = None
         self.proxy_thread = None
         self._wp_installed = None
+        self._setup_marked = False
         self._has_internet = True
         self._last_bootstrap_pct = 0
         self._bootstrap_stall_count = 0
@@ -317,6 +342,10 @@ class Daemon(PortAttributes):
         self._onionname_retry_giveup = False
         self._onionname_collision = None
         self.cloudflare_tunnel_enabled = bool(self.read_config_value("CLOUDFLARE_TUNNEL_TOKEN"))
+        # A host connector for the same tunnel (host_cloudflared, #547):
+        # True / False / None (not asked, or could not be), the views show it.
+        self.host_cloudflared = None
+        self._host_cloudflared_checked_at = 0.0
         self._quitting = False
         # Set by `daemon offline` (the launcher's stop): no probe until the
         # stop has taken the stack down (_stop_hold).
@@ -398,7 +427,9 @@ class Daemon(PortAttributes):
     _read_config_value = read_config_value
 
     def check_internet_connectivity(self):
-        return self._health_checker.check_internet_connectivity()
+        # A default route, and Tor not saying it reaches no relay (a
+        # captive portal, #139): HealthChecker.network_reachable.
+        return self._health_checker.network_reachable()
 
     def run_launcher(self, args, timeout=60, env=None):
         """`<launcher> <args>`: the returncode and stdout (stripped), or
@@ -505,6 +536,8 @@ class Daemon(PortAttributes):
         self._log_version_info()
         self._setup_environment()
         self._resolve_ports_at_start()
+        if self.os_name != OS.LINUX:
+            self._share_app_bundle()
         self.publish_state()
 
         self._power = None
@@ -778,6 +811,9 @@ class Daemon(PortAttributes):
                 self.log(f"Onion address: {self.onion_address}")
             if os.environ.get("ONIONPRESS_DAEMON_LAUNCHD"):
                 self.log("Running under launchd (" + agent_label(self.app_support) + ")")
+            elif os.environ.get("ONIONPRESS_DAEMON_DETACHED"):
+                self.log("Running without launchd (no GUI session: restarted by the next "
+                         "`onionpress start`, not after a crash)")
             elif os.environ.get("INVOCATION_ID"):
                 self.log("Running under systemd (" + systemd_unit(self.app_support) + ")")
             # Signing goes on without libsodium (a heartbeat that cannot
@@ -868,6 +904,38 @@ class Daemon(PortAttributes):
     def _read_served_address(self):
         return onion_hostname.read_served_address(self._docker)
 
+    HOST_CLOUDFLARED_INTERVAL = 300
+
+    def _check_host_cloudflared(self, now=None):
+        """While the tunnel is on, every HOST_CLOUDFLARED_INTERVAL: is a
+        host cloudflared serving the same tunnel (issue #547: the
+        menubar's launch-time pgrep, now the daemon's on both platforms;
+        the views show `host_cloudflared` from the state)."""
+        if not self.cloudflare_tunnel_enabled:
+            self.host_cloudflared = None
+            self._host_cloudflared_checked_at = 0.0
+            return
+        now = time.time() if now is None else now
+        if now - self._host_cloudflared_checked_at < self.HOST_CLOUDFLARED_INTERVAL:
+            return
+        self._host_cloudflared_checked_at = now
+        found = host_cloudflared.running(self.os_name)
+        if found is None:
+            self.log("Host cloudflared check failed (no answer)")
+        elif found and not self.host_cloudflared:
+            self.log("WARNING: Host-level cloudflared detected — this causes intermittent 502 errors")
+        elif not found and self.host_cloudflared:
+            self.log("Host-level cloudflared no longer running")
+        if found is not None:
+            self.host_cloudflared = found
+
+    def _share_app_bundle(self):
+        """Once per start on a Mac: the app bundle group-writable for the
+        admin group, so another admin user's update can replace it
+        (updater.share_bundle_with_admins; until #547 the menubar's)."""
+        if self.paths.app_bundle:
+            updater.share_bundle_with_admins(self.paths.app_bundle, log=self.log)
+
     def check_status(self):
         """One pass: containers, address, internet, WordPress, the dual
         probe and the republish trigger, the hub's loops, the captures,
@@ -889,6 +957,8 @@ class Daemon(PortAttributes):
                     "`descriptor republish` lines (REPUBLISH_ON_UNREACHABLE="
                     f"{'yes' if self._recovery.republish_enabled() else 'no'}).")
                 self._wedge_warning_fired = True
+
+            self._check_host_cloudflared()
 
             if not self.runtime_ready:
                 self.runtime_ready = self._runtime_ready()
@@ -961,6 +1031,12 @@ class Daemon(PortAttributes):
                     self.log("Internet connectivity lost")
                 elif self._has_internet and not had_internet:
                     self.log("Internet connectivity restored")
+                    # The time offline is not time spent failing to
+                    # connect: the stuck clock ("Slow to connect")
+                    # starts now (#139, T1 (b) no-route read "stuck"
+                    # right after the route came back).
+                    if not self.is_ready:
+                        self._yellow_since = time.time()
                     self.publish_state()
 
                 if not self._has_internet:
@@ -1101,7 +1177,6 @@ class Daemon(PortAttributes):
                 self._reachability_stats.reset_session(_now)
             self.is_ready = True
             self._was_ready = True
-            self.hub_client.reset_reclaim()
             self._bootstrap_stall_count = 0
             self._yellow_since = None
             self._consecutive_fail_count = 0
@@ -1109,13 +1184,7 @@ class Daemon(PortAttributes):
             elapsed = int(time.time() - self.startup_time)
             self.log(f"✓ System fully operational (launched in {elapsed}s)")
             self.last_status_logged = current_status
-            try:
-                setup_marker = self._marker(".setup_complete")
-                if not os.path.exists(setup_marker):
-                    with open(setup_marker, "w") as f:
-                        f.write("1")
-            except OSError:
-                pass
+            self._mark_setup_complete_once_installed()
             self.cloudflare_tunnel_enabled = bool(self.read_config_value("CLOUDFLARE_TUNNEL_TOKEN"))
             if not self._s3_keys_reconcile_started:
                 self._s3_keys_reconcile_started = True
@@ -1123,6 +1192,7 @@ class Daemon(PortAttributes):
             self.publish_state()
         elif ready_now:
             self.is_ready = True
+            self._mark_setup_complete_once_installed()
             self._bootstrap_stall_count = 0
             self._yellow_since = None
             self._consecutive_fail_count = 0
@@ -1245,6 +1315,32 @@ class Daemon(PortAttributes):
 
     def check_wp_installed(self):
         return status_writer.wp_installed(self._docker)
+
+    def _mark_setup_complete_once_installed(self):
+        """`.setup_complete` for a ready site whose WordPress is installed
+        (an install from before the marker, a setup that could not write
+        it). Never for an uninstalled WordPress: the start brings Tor up
+        before setup, so "reachable" alone is true of a site nobody has
+        set up, and with the marker the menubar shows no setup window
+        again. Asked on every ready pass until it is written; an answer
+        that is not a yes writes nothing."""
+        if self._setup_marked:
+            return
+        setup_marker = self._marker(".setup_complete")
+        if os.path.exists(setup_marker):
+            self._setup_marked = True
+            return
+        installed = self._wp_installed
+        if installed is None:
+            installed = self.check_wp_installed()
+        if installed is not True:
+            return
+        try:
+            with open(setup_marker, "w") as f:
+                f.write("1")
+            self._setup_marked = True
+        except OSError:
+            pass
 
     # -- the probe (the menubar's check_tor_reachability) ----------------
 

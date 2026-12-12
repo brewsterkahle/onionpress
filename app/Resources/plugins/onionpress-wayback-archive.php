@@ -2,7 +2,8 @@
 /**
  * Plugin Name: OnionPress Wayback Archive
  * Description: Archives the site's posts, home page, and RSS feed to the
- *              Internet Archive's Wayback Machine via Save Page Now (SPN2).
+ *              Internet Archive's Wayback Machine via Save Page Now (SPN2),
+ *              and the pages of a published static site with them.
  *              Fire-and-forget pipeline: a 60s cron tick polls outstanding
  *              job_ids in batch, then submits fresh work up to the account's
  *              current available-slots count. No per-URL retry counter,
@@ -99,6 +100,18 @@ define( 'OP_WB_META_RESNAPSHOT_DONE',  '_op_wayback_resnapshot_done' );
 // wp_options keys.
 define( 'OP_WB_OPT_HOME',          'op_wayback_home_state' );
 define( 'OP_WB_OPT_FEED',          'op_wayback_feed_state' );
+
+// A static site published at the root (`onionpress site publish`,
+// src/onionpress/static_site.py) is no post of any blog: the publish lists
+// its HTML pages, each with the sha256 of its file, in pages.json beside
+// the live generation, and the sweep archives those URLs with the posts.
+// Their state is one network option, keyed by URL path; a page whose file
+// is unchanged in a later publish is not archived again. The path, the cap
+// and the hash shape are static_site.py's (tests/test_static_site_wayback.py).
+define( 'OP_WB_STATIC_MANIFEST',           '/var/lib/onionpress-site/current/pages.json' );
+define( 'OP_WB_STATIC_MAX_PAGES',          20000 );
+define( 'OP_WB_STATIC_MANIFEST_MAX_BYTES', 16 * 1024 * 1024 );
+define( 'OP_WB_NET_STATIC',                'op_wayback_static_state' );
 
 // The Wayback Machine's onion mirror; every SPN, status and CDX call goes here
 // through onionheaven's SOCKS proxy. One place to change it.
@@ -729,6 +742,170 @@ function onionpress_wayback_sitewide_records() {
     return $records;
 }
 
+// ───────────────── the static site's pages (network-wide) ───────────
+
+/**
+ * The live generation's pages as path => sha256, from the list the
+ * publish wrote; array() when no static site is published or the list
+ * cannot be read. Anything in WordPress can write that volume, so the
+ * list is held to its shape: a bounded file, at most
+ * OP_WB_STATIC_MAX_PAGES entries, each a printable-ASCII path on this
+ * site that is no WordPress or dot path, with a sha256.
+ */
+function onionpress_wayback_static_pages() {
+    $file = (string) apply_filters( 'onionpress_wayback_static_manifest', OP_WB_STATIC_MANIFEST );
+    clearstatcache();
+    if ( $file === '' || ! is_file( $file ) ) {
+        return array();
+    }
+    $size = (int) @filesize( $file );
+    if ( $size <= 0 || $size > OP_WB_STATIC_MANIFEST_MAX_BYTES ) {
+        return array();
+    }
+    $data = @json_decode( (string) @file_get_contents( $file, false, null, 0, OP_WB_STATIC_MANIFEST_MAX_BYTES ), true );
+    if ( ! is_array( $data ) || ! is_array( $data['pages'] ?? null ) ) {
+        return array();
+    }
+    $pages = array();
+    foreach ( $data['pages'] as $path => $hash ) {
+        if ( count( $pages ) >= OP_WB_STATIC_MAX_PAGES ) {
+            break;
+        }
+        $path = (string) $path;
+        if ( strlen( $path ) > 2048
+            || ! preg_match( '#^/(?!wp-)[\x21-\x7e]*$#Di', $path )
+            || preg_match( '#[?\#\\\\"<>]|//|(^|/)\.#', $path )
+            || ! is_string( $hash ) || ! preg_match( '/^[0-9a-f]{64}$/D', $hash ) ) {
+            continue;
+        }
+        $pages[ $path ] = $hash;
+    }
+    return $pages;
+}
+
+/**
+ * The pages' sweep state, path => array( 'h' => the file's sha256 when
+ * the entry was made, 'archived_at', 'snapshot_ts', 'job_id',
+ * 'submitted_at', 'last_error_ext', 'last_error_at' ). Held in memory
+ * for one iteration in $GLOBALS['onionpress_wayback_static']
+ * (onionpress_wayback_static_load … _save): one write of the option, not
+ * one per page.
+ */
+$GLOBALS['onionpress_wayback_static'] = array( 'state' => array(), 'dirty' => false );
+
+/**
+ * Read the state as stored now and fit it to the live generation: an
+ * entry for a page that is gone, or whose file changed, is dropped, so
+ * that page is archived again. With no static site published the state
+ * is kept as it is (a `site rollback` brings the pages back). Returns
+ * the pages.
+ */
+function onionpress_wayback_static_load() {
+    $memory = &$GLOBALS['onionpress_wayback_static'];
+    $state  = onionpress_wayback_net_get( OP_WB_NET_STATIC, array() );
+    $memory['state'] = is_array( $state ) ? $state : array();
+    $memory['dirty'] = false;
+    $pages = onionpress_wayback_static_pages();
+    if ( empty( $pages ) ) {
+        return array();
+    }
+    foreach ( $memory['state'] as $path => $entry ) {
+        if ( ! isset( $pages[ $path ] ) || ! is_array( $entry ) || ( $entry['h'] ?? '' ) !== $pages[ $path ] ) {
+            unset( $memory['state'][ $path ] );
+            $memory['dirty'] = true;
+        }
+    }
+    return $pages;
+}
+
+function onionpress_wayback_static_save() {
+    $memory = &$GLOBALS['onionpress_wayback_static'];
+    if ( $memory['dirty'] ) {
+        onionpress_wayback_net_set( OP_WB_NET_STATIC, $memory['state'] );
+        $memory['dirty'] = false;
+    }
+}
+
+/** Apply a patch to one page's state; an empty value removes the key. */
+function onionpress_wayback_static_write( $path, $hash, array $patch ) {
+    static $kept = array( 'archived_at', 'snapshot_ts', 'job_id', 'submitted_at', 'last_error_ext', 'last_error_at' );
+    $memory = &$GLOBALS['onionpress_wayback_static'];
+    $entry  = $memory['state'][ $path ] ?? array();
+    $entry['h'] = $hash;
+    foreach ( $patch as $k => $v ) {
+        if ( ! in_array( $k, $kept, true ) ) continue;
+        if ( $v === '' || $v === 0 || $v === 0.0 ) {
+            unset( $entry[ $k ] );
+        } else {
+            $entry[ $k ] = $v;
+        }
+    }
+    $memory['state'][ $path ] = $entry;
+    $memory['dirty'] = true;
+}
+
+function onionpress_wayback_static_record( $onion, $path, $hash ) {
+    return array(
+        'key'   => 'static:' . $path,
+        'url'   => 'http://' . $onion . $path,
+        'write' => function( $patch ) use ( $path, $hash ) {
+            onionpress_wayback_static_write( $path, $hash, $patch );
+        },
+    );
+}
+
+/** Pages with a job at SPN, as job_id => record. After _static_load(). */
+function onionpress_wayback_static_in_flight( array $pages ) {
+    $onion  = onionpress_wayback_onion_addr();
+    $memory = &$GLOBALS['onionpress_wayback_static'];
+    $records = array();
+    if ( empty( $onion ) ) {
+        return $records;
+    }
+    foreach ( $memory['state'] as $path => $entry ) {
+        $job_id = (string) ( $entry['job_id'] ?? '' );
+        if ( $job_id === '' || ! isset( $pages[ $path ] ) ) continue;
+        $rec = onionpress_wayback_static_record( $onion, $path, $pages[ $path ] );
+        $rec['submitted_at'] = (int) ( $entry['submitted_at'] ?? 0 );
+        $records[ $job_id ] = $rec;
+    }
+    return $records;
+}
+
+/** Up to $limit pages neither archived nor in flight. After _static_load(). */
+function onionpress_wayback_static_needing_submit( array $pages, $limit ) {
+    $onion  = onionpress_wayback_onion_addr();
+    $memory = &$GLOBALS['onionpress_wayback_static'];
+    $records = array();
+    if ( empty( $onion ) ) {
+        return $records;
+    }
+    foreach ( $pages as $path => $hash ) {
+        if ( count( $records ) >= (int) $limit ) break;
+        $entry = $memory['state'][ $path ] ?? array();
+        if ( ! empty( $entry['archived_at'] ) || ! empty( $entry['job_id'] ) ) continue;
+        $records[] = onionpress_wayback_static_record( $onion, $path, $hash );
+    }
+    return $records;
+}
+
+/** Counts of the static site's pages, in onionpress_wayback_queue_totals()'s shape. */
+function onionpress_wayback_static_totals() {
+    $pages = onionpress_wayback_static_load();
+    $memory = &$GLOBALS['onionpress_wayback_static'];
+    $out = array( 'archived' => 0, 'in_flight' => 0, 'remaining' => 0, 'total' => count( $pages ) );
+    foreach ( $pages as $path => $hash ) {
+        $entry = $memory['state'][ $path ] ?? array();
+        if ( ! empty( $entry['job_id'] ) ) {
+            $out['in_flight']++;
+        } elseif ( ! empty( $entry['archived_at'] ) ) {
+            $out['archived']++;
+        }
+    }
+    $out['remaining'] = max( 0, $out['total'] - $out['archived'] - $out['in_flight'] );
+    return $out;
+}
+
 // ─────────────────────── network-wide sweep state ───────────────────
 
 /**
@@ -879,7 +1056,8 @@ function onionpress_wayback_sweep() {
  * Sum queue totals across every subsite the sweep works on (excluded
  * subsites are left out). Returns an array with 'archived', 'in_flight',
  * 'remaining', and 'total' post counts (counting publish posts + pages
- * only).
+ * only), a published static site's pages counted in, and those alone
+ * under 'static'.
  */
 function onionpress_wayback_queue_totals() {
     $out = array( 'archived' => 0, 'in_flight' => 0, 'remaining' => 0, 'total' => 0 );
@@ -909,7 +1087,12 @@ function onionpress_wayback_queue_totals() {
             if ( function_exists( 'restore_current_blog' ) ) restore_current_blog();
         }
     }
+    $static = onionpress_wayback_static_totals();
+    $out['total']     += $static['total'];
+    $out['archived']  += $static['archived'];
+    $out['in_flight'] += $static['in_flight'];
     $out['remaining'] = max( 0, $out['total'] - $out['archived'] - $out['in_flight'] );
+    $out['static']    = $static;
     return $out;
 }
 
@@ -991,6 +1174,19 @@ function onionpress_wayback_sweep_loop( $token ) {
             }
         }
 
+        // The static site at the root, if one is published: no blog's, so
+        // once per pass, from whichever blog the loop runs in.
+        $static = onionpress_wayback_static_totals();
+        if ( $static['remaining'] > 0 || $static['in_flight'] > 0 ) {
+            $any_work = true;
+            $stats = onionpress_wayback_sweep_iteration( true );
+            if ( is_array( $stats ) ) {
+                foreach ( $totals as $k => $_ ) {
+                    $totals[ $k ] += (int) ( $stats[ $k ] ?? 0 );
+                }
+            }
+        }
+
         if ( ! $any_work ) {
             $runtime = (int) ( microtime( true ) - $loop_start );
             onionpress_wayback_log( sprintf(
@@ -1035,10 +1231,27 @@ function onionpress_wayback_sweep_loop( $token ) {
 
 /**
  * One sweep iteration. Formerly the body of onionpress_wayback_sweep;
- * called in a loop from the new entry point above.
+ * called in a loop from the new entry point above. With $static it works
+ * on the static site's pages instead of the current blog's posts, home
+ * and feed: the same gates, polling, CDX rescue and submit.
  */
-function onionpress_wayback_sweep_iteration() {
+function onionpress_wayback_sweep_iteration( $static = false ) {
+    if ( ! $static ) {
+        return onionpress_wayback_sweep_records( null );
+    }
+    $pages = onionpress_wayback_static_load();
+    try {
+        return onionpress_wayback_sweep_records( $pages );
+    } finally {
+        onionpress_wayback_static_save();
+    }
+}
+
+/** The iteration's body: $static_pages null for the current blog. */
+function onionpress_wayback_sweep_records( $static_pages ) {
     $now = time();
+    $is_static = is_array( $static_pages );
+    $sitewide  = $is_static ? array() : onionpress_wayback_sitewide_records();
 
     // Global back-off gate — either we recently saw available=0, failed
     // a self-reachability check, or SPN status was unreachable.
@@ -1073,9 +1286,11 @@ function onionpress_wayback_sweep_iteration() {
     $deadline = microtime( true ) + OP_WB_SWEEP_BUDGET_SEC;
 
     // ---- Step A: poll all outstanding job_ids in batches ----
-    $in_flight = onionpress_wayback_posts_with_in_flight();
+    $in_flight = $is_static
+        ? onionpress_wayback_static_in_flight( $static_pages )
+        : onionpress_wayback_posts_with_in_flight();
     // Add home + feed in-flight jobs
-    foreach ( onionpress_wayback_sitewide_records() as $rec ) {
+    foreach ( $sitewide as $rec ) {
         $state = $rec['read']();
         if ( ! empty( $state['job_id'] ) && empty( $state['archived_at'] ) ) {
             $in_flight[ $state['job_id'] ] = array(
@@ -1198,7 +1413,7 @@ function onionpress_wayback_sweep_iteration() {
     $to_submit = array();      // map: key → url
     $records_by_key = array(); // map: key → record (for write-back)
 
-    foreach ( onionpress_wayback_sitewide_records() as $rec ) {
+    foreach ( $sitewide as $rec ) {
         if ( count( $to_submit ) >= $budget ) break;
         $state = $rec['read']();
         if ( ! empty( $state['archived_at'] ) ) continue;
@@ -1208,7 +1423,9 @@ function onionpress_wayback_sweep_iteration() {
     }
 
     if ( count( $to_submit ) < $budget ) {
-        $posts = onionpress_wayback_posts_needing_submit( $budget - count( $to_submit ) );
+        $posts = $is_static
+            ? onionpress_wayback_static_needing_submit( $static_pages, $budget - count( $to_submit ) )
+            : onionpress_wayback_posts_needing_submit( $budget - count( $to_submit ) );
         foreach ( $posts as $rec ) {
             if ( count( $to_submit ) >= $budget ) break;
             $to_submit[ $rec['key'] ] = $rec['url'];
@@ -1240,7 +1457,7 @@ function onionpress_wayback_sweep_iteration() {
 
     $elapsed = round( microtime( true ) - ( $deadline - OP_WB_SWEEP_BUDGET_SEC ), 2 );
     onionpress_wayback_log( sprintf(
-        'Sweep: avail=%d polled(success=%d cdx-hit=%d err=%d pending=%d skipped-young=%d) submitted=%d elapsed=%ss',
+        ( $is_static ? 'Sweep (static site)' : 'Sweep' ) . ': avail=%d polled(success=%d cdx-hit=%d err=%d pending=%d skipped-young=%d) submitted=%d elapsed=%ss',
         $available, $polled_success, $polled_cdx_hit, $polled_error, $polled_pending,
         count( $in_flight ) - count( $ripe_job_ids ), $submitted, $elapsed
     ) );
@@ -1562,22 +1779,24 @@ add_action( 'admin_post_onionpress_wayback_action', function () {
             // time in practice. Clearing it lets cron fire immediately.
             // It is the main site's cron that runs the sweep, so its
             // transient and its wp-cron.php, whichever site the page is on.
+            // Schedule an immediate cron fire so the sweep starts in a
+            // separate request (admin page doesn't hang for the whole
+            // daemon run).
+            onionpress_wayback_schedule_now();
             $main = function_exists( 'get_main_site_id' ) ? get_main_site_id() : 1;
             if ( is_multisite() ) {
                 switch_to_blog( $main );
             }
             delete_transient( 'doing_cron' );
+            // And have WP run it right now (WP-Cron only fires on HTTP).
+            // spawn_cron()'s loopback goes through `cron_request`, which
+            // onionpress-tor-proxy.php points at http://localhost; the
+            // main site's own URL (#409) was the onion or the owner's
+            // localhost:8080, neither reachable from the container.
+            spawn_cron();
             if ( is_multisite() ) {
                 restore_current_blog();
             }
-            // Schedule an immediate cron fire so the sweep starts in a
-            // separate request (admin page doesn't hang for the whole
-            // daemon run).
-            onionpress_wayback_schedule_now();
-            // Also spawn a loopback to wp-cron.php so WP actually runs
-            // scheduled events right now (WP-Cron only fires on HTTP).
-            $cron_url = get_site_url( $main, 'wp-cron.php?doing_wp_cron=' . microtime( true ) );
-            wp_remote_post( $cron_url, array( 'timeout' => 0.01, 'blocking' => false, 'sslverify' => false ) );
             $msg = 'Daemon kicked — archiving will begin within a few seconds.';
             break;
         case 'clear_backoff':
@@ -1668,7 +1887,7 @@ function onionpress_wayback_admin_page() {
         <table class="wp-list-table widefat striped" style="max-width:720px;">
             <tbody>
                 <tr>
-                    <th style="width:220px;">Total posts</th>
+                    <th style="width:220px;">Total posts and pages</th>
                     <td><?php echo number_format_i18n( $totals['total'] ); ?></td>
                 </tr>
                 <tr>
@@ -1679,6 +1898,13 @@ function onionpress_wayback_admin_page() {
                         <?php endif; ?>
                     </td>
                 </tr>
+                <?php if ( $totals['static']['total'] > 0 ) : ?>
+                <tr>
+                    <th>Of those, static site pages</th>
+                    <td><?php echo number_format_i18n( $totals['static']['archived'] ); ?>
+                        of <?php echo number_format_i18n( $totals['static']['total'] ); ?> archived</td>
+                </tr>
+                <?php endif; ?>
                 <tr>
                     <th>In flight at SPN</th>
                     <td><?php echo number_format_i18n( $totals['in_flight'] ); ?> (submitted, awaiting capture result)</td>

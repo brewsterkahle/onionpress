@@ -3,9 +3,9 @@
 OnionHeaven Takeover Worker — runs inside onionheaven-takeover-N containers.
 
 Watches the registry DB for rows assigned to this container with
-release_pending flags set. Executes the actual
-tor-manager release commands locally (this container has its
-own Tor instance with a control port).
+release_pending flags set. Hands the releases to this container's own
+queue manager (onionheaven-queue-manager.py), which runs the DEL_ONION on
+this container's Tor.
 
 Each takeover container has its own Tor guard pool, preventing the
 circuit exhaustion cascade that occurs when a single Tor daemon handles
@@ -20,6 +20,7 @@ Main loop (every 2s):
   - Heartbeat every 30s
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -29,8 +30,9 @@ from datetime import datetime, timezone
 from onionheaven_common import (
     db_connect, db_commit_with_retry, db_ensure_schema, log,
     _takeover_local, _release_local, onion_address_ok,
-    TOR_MANAGER, ONIONHEAVEN_DATA_DIR,
+    QUEUE_MANAGER, ONIONHEAVEN_DATA_DIR,
 )
+import tor_control
 
 CONTAINER_NAME = os.environ.get("CONTAINER_NAME", "unknown")
 MAX_SERVICES = int(os.environ.get("MAX_TAKEOVER_SERVICES", "10"))
@@ -125,9 +127,13 @@ def process_releases(conn):
     return count
 
 
-# audit_result for a row whose healthcheck_address is not an onion address:
-# never fetched, and (like confirmed_dead) never a release.
+# audit_result values. No audit result is ever a release (issue #455): only
+# the site's signed /online releases a takeover.
+# A healthcheck_address that is not an onion address: never fetched.
 AUDIT_INVALID_ADDRESS = "invalid_healthcheck_address"
+# Something answered at the healthcheck address; nothing proves it was the site.
+AUDIT_UNSIGNED_ANSWER = "unsigned_answer"
+AUDIT_CONFIRMED_DEAD = "confirmed_dead"
 
 
 def _check_healthcheck(healthcheck_address):
@@ -135,9 +141,10 @@ def _check_healthcheck(healthcheck_address):
 
     Only one v3 onion address, whole, is fetched (onion_address_ok). The
     value comes from the registry, which onionpress-tor and every takeover
-    worker can write as root, and an answer here releases a takeover: a
-    clearnet host (through a Tor exit), a host:port, userinfo or curl's
-    {}/[] URL globbing would let whoever wrote the row decide that answer.
+    worker can write as root: a clearnet host (through a Tor exit), a
+    host:port, userinfo or curl's {}/[] URL globbing would let whoever wrote
+    the row decide the answer. The answer is only logged and recorded; it
+    releases nothing.
     """
     if not onion_address_ok(healthcheck_address, "audit the healthcheck address"):
         return False
@@ -185,40 +192,24 @@ def process_audits(conn):
         return 1
 
     if _check_healthcheck(ha):
-        # False positive — site is actually alive
-        log(f"takeover-worker: FALSE POSITIVE: {ha} (content: {ca}) responded — releasing")
-        conn.execute(
-            "UPDATE registry SET audit_result = 'false_positive', audit_at = ?, "
-            "audit_pending = NULL "
-            "WHERE content_address = ? AND healthcheck_address = ?",
-            (now_str, ca, ha)
-        )
-        db_commit_with_retry(conn)
-        # Release via local tor-manager and update DB
-        ok = _release_local(ca)
-        if ok:
-            conn.execute(
-                "UPDATE registry SET status = 'online', last_released = ?, "
-                "takeover_pending = NULL, release_pending = NULL "
-                "WHERE content_address = ? AND healthcheck_address = ?",
-                (now_str, ca, ha)
-            )
-            # Decrement assigned_count
-            conn.execute(
-                "UPDATE takeover_containers SET assigned_count = MAX(0, assigned_count - 1) "
-                "WHERE container_name = ?",
-                (CONTAINER_NAME,)
-            )
-            db_commit_with_retry(conn)
+        # An answer at the healthcheck address proves nothing about who
+        # gave it (issue #455): an old backup or the old machine holding
+        # the healthcheck key, or a cached or proxied page, answers too.
+        # So the audit never releases. The site's own /online, signed with
+        # its content key and sent every minute by every client, is what
+        # releases a takeover (release_function in web-server.py).
+        log(f"takeover-worker: {ha} (content: {ca}) answered the audit, "
+            f"unsigned — the takeover stays until the site's signed /online")
+        result = AUDIT_UNSIGNED_ANSWER
     else:
-        # Confirmed dead — clear audit_pending
-        conn.execute(
-            "UPDATE registry SET audit_result = 'confirmed_dead', audit_at = ?, "
-            "audit_pending = NULL "
-            "WHERE content_address = ? AND healthcheck_address = ?",
-            (now_str, ca, ha)
-        )
-        db_commit_with_retry(conn)
+        result = AUDIT_CONFIRMED_DEAD
+    conn.execute(
+        "UPDATE registry SET audit_result = ?, audit_at = ?, "
+        "audit_pending = NULL "
+        "WHERE content_address = ? AND healthcheck_address = ?",
+        (result, now_str, ca, ha)
+    )
+    db_commit_with_retry(conn)
 
     return 1
 
@@ -258,23 +249,33 @@ def wait_for_db():
     return True
 
 
+def _bootstrapped():
+    """Has this container's Tor bootstrapped to 100 %?"""
+    try:
+        with tor_control.Controller.connect(timeout=5) as ctl:
+            return "PROGRESS=100" in (ctl.getinfo("status/bootstrap-phase") or "")
+    except (OSError, ValueError):
+        return False
+
+
+def _queue_manager_up():
+    """Does the queue manager in this container answer `status`?"""
+    try:
+        result = subprocess.run(["python3", QUEUE_MANAGER, "status"],
+                                capture_output=True, text=True, timeout=10)
+        return result.returncode == 0 and "error" not in json.loads(result.stdout or "{}")
+    except Exception:
+        return False
+
+
 def wait_for_tor():
-    """Wait for C Tor's control port to be ready (bootstrapped)."""
+    """Wait for C Tor to bootstrap and the queue manager, which takes the
+    startup reconciliation's takeovers, to answer."""
     log("takeover-worker: waiting for Tor to bootstrap...")
     for attempt in range(60):
-        try:
-            result = subprocess.run(
-                ["sh", "-c",
-                 'cookie=$(xxd -p /var/lib/tor/control_auth_cookie 2>/dev/null | tr -d "\\n"); '
-                 '[ -n "$cookie" ] && printf "AUTHENTICATE %s\\r\\nGETINFO status/bootstrap-phase\\r\\nQUIT\\r\\n" '
-                 '"$cookie" | nc -w 2 127.0.0.1 9051'],
-                capture_output=True, text=True, timeout=10,
-            )
-            if "PROGRESS=100" in result.stdout:
-                log("takeover-worker: Tor bootstrapped and ready")
-                return True
-        except Exception:
-            pass
+        if _bootstrapped() and _queue_manager_up():
+            log("takeover-worker: Tor bootstrapped and ready")
+            return True
         time.sleep(2)
     log("WARNING: Tor not bootstrapped after 120s, proceeding anyway")
     return False

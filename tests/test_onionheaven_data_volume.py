@@ -189,10 +189,9 @@ class TestPaths(unittest.TestCase):
     def test_image_scripts_agree(self):
         qm = _read("app/Resources/docker/tor/onionheaven-queue-manager.py")
         self.assertRegex(qm, rf'(?m)^KEYS_DIR = "{re.escape(oc.KEYS_DIR)}"$')
-        tm = _read("app/Resources/docker/tor/onionheaven-tor-manager.sh")
-        self.assertIn(f'ONIONHEAVEN_KEYS_DIR="{oc.KEYS_DIR}"', tm)
-        redirect = _read("app/Resources/docker/tor/onionheaven-redirect.sh")
-        self.assertEqual(redirect.count(f"sqlite3 {oc.DB_PATH}"), 2)
+        redirect = _read("app/Resources/docker/tor/onionheaven-redirect.py")
+        self.assertIn("from onionheaven_common import DB_PATH", redirect)
+        self.assertNotIn("/var/lib/", redirect)
         entrypoint = _read("app/Resources/docker/tor/entrypoint.sh")
         self.assertIn(f"mkdir -p {oc.KEYS_DIR}", entrypoint)
         self.assertIn(f'HEARTBEAT_LOG="{HUB_DIR}/heartbeat.log"', entrypoint)
@@ -301,7 +300,7 @@ class TestImage(unittest.TestCase):
         start = self.entrypoint.index('if [ "${ONIONHEAVEN}" = "1" ]; then')
         branch = self.entrypoint[start:self.entrypoint.index("SOCKS-only mode", start)]
         call = branch.index("migrate_onionheaven_data")
-        self.assertLess(call, branch.index("/onionheaven-redirect.sh &"))
+        self.assertLess(call, branch.index("/onionheaven-redirect.py &"))
         self.assertLess(call, branch.index("python3 /onionheaven-heartbeat.py"))
 
     def test_workers_do_not_migrate(self):
@@ -343,20 +342,12 @@ class TestWorkerMounts(unittest.TestCase):
         argv = farm.worker_run_argv("onionheaven-takeover-0", "img@sha256:" + "a" * 64)
         self.assertEqual(self._volume_args(argv), [f"{VOLUME}:{HUB_DIR}"])
 
-    def test_dead_code_spawners_agree(self):
-        """Not called today, but they must not bring the old mount back."""
+    def test_no_host_spawner_is_left(self):
+        """The farm controller is the one spawner: the host's unused
+        ContainerManager.start_farm_worker went on 2026-11-04, and the Mac
+        launcher's _start_takeover_worker before it."""
         from onionpress.containers import ContainerManager
-        from onionpress.docker import Docker
-        docker = mock.Mock(spec=Docker)
-        docker.run.return_value = mock.Mock(ok=True, stderr="")
-        tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, tmp, True)
-        paths = mock.Mock(config_file=os.path.join(tmp, "config"), docker_dir=tmp)
-        cm = ContainerManager(docker, paths, port_config=mock.Mock())
-        cm.start_farm_worker(0, image="img")
-        self.assertEqual(self._volume_args(docker.run.call_args.args[0]),
-                         [f"{VOLUME}:{HUB_DIR}"])
-        # The Mac launcher's unused _start_takeover_worker is gone.
+        self.assertFalse(hasattr(ContainerManager, "start_farm_worker"))
         self.assertNotIn("TAKEOVER_WORKER=1", _read("app/MacOS/onionpress"))
 
 

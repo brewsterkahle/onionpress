@@ -31,7 +31,7 @@ SETTINGS_HELP = {
     "VM_MEMORY": (
         "Virtual Machine Memory (GB)\n\n"
         "RAM allocated to the Linux VM that runs WordPress, Tor, and MariaDB.\n"
-        "1 GB is sufficient for normal use. Increase if you run many plugins "
+        "2 GB is sufficient for normal use (the stack idles near 1 GB). Increase if you run many plugins "
         "or experience out-of-memory issues.\n\n"
         "Requires restart to take effect."
     ),
@@ -182,7 +182,7 @@ _LABELS = {
 # Settings form definition: (key, default)
 SETTINGS_KEYS = [
     ("ADDRESS_PREFIX", "op2"),
-    ("VM_MEMORY", "1"),
+    ("VM_MEMORY", "2"),
     ("VM_CPU", "2"),
     ("PREVENT_SLEEP", "normal"),
     ("LAUNCH_ON_LOGIN", "yes"),
