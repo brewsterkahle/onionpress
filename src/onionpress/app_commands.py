@@ -42,6 +42,8 @@ ONIONNAME_RETRY_MARKER = ".onionname-retry"
 ONIONNAME_DECLINED = "declined"
 # Said when an onionname is recorded but not registered because
 # OnionHeaven (or OnionHome) is off on this install.
+ONIONNAME_KEPT_NOTE = ("OnionHome did not answer just now; the name stays recorded as "
+                       "registered.")
 ONIONNAME_OFF_NOTE = ("Not registered with OnionHome: onionnames are registered only while "
                       "OnionHeaven is on (REGISTER_WITH_ONIONHEAVEN), and it is off on "
                       "this install.")
@@ -391,7 +393,7 @@ def open_command(what, paths, docker, *, json_output=False, out=None, extension_
 
 
 # ---------------------------------------------------------------------------
-# onionname show | set | skip
+# onionname show | set | skip | release
 # ---------------------------------------------------------------------------
 
 def onionname_record(config_file):
@@ -417,7 +419,7 @@ def onionname_show(paths, *, json_output=False, out=None):
     print(f"onionname: {record['name']}", file=out)
     print(f"address: {record['address'] or '(not recorded)'}", file=out)
     print("registered: " + ("yes" if record["registered"] else
-                            "no (left unregistered: onionpress onionname set NAME picks one)"
+                            "no (left unregistered: onionpress onionname set NAME --rename-site renames the site)"
                             if record["declined"] else "no"), file=out)
     if record["url"]:
         print(f"url: {record['url']}", file=out)
@@ -440,19 +442,26 @@ class OnionnameOutcome(collections.namedtuple(
     """What register_onionname did: status "registered" (OnionHome took
     it for the served address), "recorded" (kept unregistered: the site
     is not running, OnionHome did not answer, or *register* was False),
-    "taken" (OnionHome has it for another address: nothing recorded),
+    "kept" (it was recorded as registered and stays so, OnionHome not
+    answering now), "taken" (OnionHome has it for another address: nothing recorded),
     "invalid" (*error* says why: nothing recorded) or "unsaved" (the
     config could not be written: *error*)."""
 
 
 def register_onionname(name, paths, docker, os_name, log, *, registrar=None,
-                       register=True):
+                       register=True, save=True):
     """Check *name*, register it with OnionHome under the served address
     when there is one, and record it in the config (ONIONNAME,
     ONIONNAME_ADDRESS, ONIONNAME_REGISTERED) unless it is taken. One
     implementation for `onionname set` and the setup (issue #527). A name
     left unregistered is retried by the daemon (.onionname-retry on a Mac).
-    *register* False records it unregistered without asking OnionHome."""
+    *register* False records it unregistered without asking OnionHome.
+
+    A name the config already records as registered is never turned back
+    into an unregistered one because OnionHome did not answer this time
+    ("kept"). *save* False writes nothing (the site's rename records the
+    name itself, once WordPress has it): then the answer is "registered",
+    "taken", "invalid" or "unregistered" (*error* says why)."""
     from . import setup_logic
     name = (name or "").strip()
     ok, reason = setup_logic.validate_onionname(name)
@@ -479,6 +488,18 @@ def register_onionname(name, paths, docker, os_name, log, *, registrar=None,
         return OnionnameOutcome("taken", name, list(result.suggestions or []), "", "")
 
     registered = result is not None and result.ok
+    if not save:
+        if registered:
+            return OnionnameOutcome("registered", name, [], address, "")
+        why = ("onionnames are off (OnionHeaven or OnionHome is off in the config)"
+               if not onionhome else "the site is not running" if not address
+               else "OnionHome did not answer")
+        return OnionnameOutcome("unregistered", name, [], "", why)
+    record = onionname_record(paths.config_file)
+    if not registered and record["name"] == name and record["registered"]:
+        log(f"onionname: {name!r} stays registered (not confirmed just now: "
+            f"{result.status if result is not None else 'OnionHome was not asked'})")
+        return OnionnameOutcome("kept", name, [], ONIONNAME_KEPT_NOTE, "")
     try:
         _save_onionname(paths, log, name, address if registered else "", registered)
     except (ValueError, OSError) as e:
@@ -518,7 +539,8 @@ def onionname_skip(paths, log, *, json_output=False, out=None):
     name" to a taken onionname. The recorded name stays (it is the
     owner's WordPress login) with ONIONNAME_REGISTERED=declined, which
     the daemon's retry leaves alone, so no start asks again. A registered
-    name is left as it is; `onionname set NAME` picks one later."""
+    name is left as it is; `onionname set NAME --rename-site` renames
+    the site to a free name later."""
     out = out or sys.stdout
     record = onionname_record(paths.config_file)
     if record["name"] and not record["registered"] and not record["declined"]:
@@ -538,7 +560,8 @@ def onionname_skip(paths, log, *, json_output=False, out=None):
         print(f"'{record['name']}' is registered: nothing to skip.", file=out)
     else:
         print(f"'{record['name']}' stays unregistered and OnionPress will not ask again. "
-              "Pick a name any time: onionpress onionname set NAME", file=out)
+              "The site can be renamed to a free name any time: "
+              "onionpress onionname set NAME --rename-site", file=out)
     return 0
 
 
@@ -555,8 +578,7 @@ def onionname_release(name, paths, docker, log, *, json_output=False, out=None,
     """`onionpress onionname release NAME [--json]`: give a name this
     address holds at OnionHome back (the registrar's signed release), for
     a name left behind by a change of name. The name the config records
-    is the site's own and is refused: pick another with `onionname set`
-    first. The config is not written. A release takes a name back, so it
+    is the site's own and is refused. The config is not written. A release takes a name back, so it
     goes to the config's OnionHome whether or not OnionHeaven is on (only
     a registration needs it on). Exit 0 released, 1 not, 2 a name that
     cannot be released."""
@@ -580,8 +602,7 @@ def onionname_release(name, paths, docker, log, *, json_output=False, out=None,
     if not ok:
         return answer(2, setup_logic.onionname_error_message(reason))
     if name == onionname_of(paths.config_file):
-        return answer(2, f"'{name}' is this site's onionname. Pick another first "
-                         "(onionpress onionname set NAME), then release this one.")
+        return answer(2, f"'{name}' is this site's onionname: it is not released.")
     onionhome = _config.read_value(paths.config_file, ONIONHOME_ADDRESS_KEY,
                                    DEFAULT_ONIONHOME_ADDRESS).strip()
     if not key_manager.is_valid_onion_address(onionhome):
@@ -605,23 +626,74 @@ def onionname_release(name, paths, docker, log, *, json_output=False, out=None,
                      f"{RELEASE_REASONS.get(result.status, 'OnionHome answered with an error')}.")
 
 
+def onionname_fixed_message(site_name, registered):
+    """Why `onionname set OTHER` is refused on a site that is set up."""
+    fixed = (f"The onionname is fixed once the site is set up: '{site_name}' is also the "
+             f"site's path (/{site_name}/) and its WordPress login.")
+    if registered:
+        return fixed + f" '{site_name}' is registered and stays this site's name."
+    return (fixed + f" '{site_name}' is not registered, so the whole site can still be "
+            "renamed to a name that is free: onionpress onionname set NAME --rename-site")
+
+
 def onionname_set(name, paths, docker, os_name, log, *, json_output=False, out=None,
-                  registrar=None, rename_admin=False):
-    """`onionpress onionname set NAME [--rename-admin] [--json]`: the
-    menubar's pick-another-name dialog (register_onionname). A name
-    OnionHome says is taken is not recorded (exit 2, with its
-    suggestions). With *rename_admin* (after a collision, issue #527) the
-    WordPress admin is renamed to NAME (setup_logic.rename_wp_user: the
-    user whose login is the old onionname, else the install's owner).
-    The rename is checked before anything is registered or recorded: one
-    that cannot be done is exit 1 with nothing changed. A rename that
-    fails after that check is exit 1 too, the name recorded all the same."""
+                  registrar=None, rename_site=False):
+    """`onionpress onionname set NAME [--rename-site] [--json]`.
+
+    Until the site is set up the name is free to choose: NAME is checked,
+    registered and recorded (register_onionname), a taken one refused
+    with its suggestions (exit 2).
+
+    Once WordPress is installed (.setup_complete) the onionname is fixed:
+    it is the site's path and the owner's login as well as the name
+    OnionHome points at the address. The site's name is the one WordPress
+    has (the owner's login; the config's when WordPress does not answer).
+      - NAME is the site's name: registered (the daemon's retry) and
+        recorded, which also puts right a config that says another name.
+      - Another NAME: refused (exit 2), unless the site's name is not
+        registered and *rename_site* asks for the rename of everything:
+        the rename is checked, NAME registered (it must register: taken,
+        or no answer, changes nothing), then the login and the site's path
+        renamed (setup_logic.rename_site) and the name recorded. A rename
+        that fails after the registration gives NAME back and is exit 1."""
     from . import setup_logic
     out = out or sys.stdout
     old_name = onionname_of(paths.config_file)
     from . import static_site
     wanted = (name or "").strip()
+
+    def refuse(rc, error, **fields):
+        if json_output:
+            print(json.dumps({"ok": False, "error": error, "name": old_name, **fields}),
+                  file=out)
+        else:
+            print(f"ERROR: {error}", file=sys.stderr)
+        return rc
+
+    set_up = os.path.exists(os.path.join(paths.data_dir, setup_logic.SETUP_COMPLETE_MARKER))
+    valid = setup_logic.validate_onionname(wanted)[0]
+    owner = site_name = ""
     renaming = False
+    if set_up and valid:
+        owner = setup_logic.site_owner_login(old_name, docker=docker, log=log)
+        site_name = owner or old_name
+        record = onionname_record(paths.config_file)
+        registered = record["registered"] and record["name"] == site_name
+        if site_name and wanted != site_name:
+            if not rename_site or registered:
+                log(f"onionname: {wanted!r} refused: the site's name is {site_name!r}, fixed "
+                    "since its setup")
+                return refuse(2, onionname_fixed_message(site_name, registered),
+                              name=site_name, fixed=True)
+            if not owner:
+                return refuse(1, "Nothing was changed: WordPress is not answering, and the "
+                                 "rename needs it. Start OnionPress and try again.")
+            if old_name and old_name != owner:
+                return refuse(1, f"Nothing was changed: the config records '{old_name}', but "
+                                 f"the site WordPress has is '{owner}'. Put that right first: "
+                                 f"onionpress onionname set {owner}")
+            renaming = True
+
     if static_site.hidden_by_site(wanted, paths.data_dir):
         # The published static site answers /NAME/: the name's WordPress
         # site would be hidden behind it. Refused before anything is asked.
@@ -630,22 +702,27 @@ def onionname_set(name, paths, docker, os_name, log, *, json_output=False, out=N
             f"The static site published at the root has a /{wanted}/ "
             "of its own, which would hide this name's site. Pick another name, "
             "or publish the static site without that folder.")
+    elif renaming:
+        check = setup_logic.check_site_rename(owner, wanted, docker=docker, log=log)
+        if not check.ok:
+            log(f"onionname: {wanted!r} not registered: the site's rename would fail: "
+                f"{check.error}")
+            return refuse(1, f"Nothing was changed: the site cannot be renamed to "
+                             f"'{wanted}' ({check.error}). It is still '{owner}'.",
+                          site_renamed=False)
+        if registrar is None:
+            from .onionnames_registrar import Registrar, configured_onionhome
+            onionhome = configured_onionhome(paths.config_file, log)
+            if onionhome:
+                registrar = Registrar(docker, log=log, onionhome_address=onionhome)
+        outcome = register_onionname(wanted, paths, docker, os_name, log, registrar=registrar,
+                                     save=False)
+        if outcome.status == "unregistered":
+            log(f"onionname: the site is not renamed to {wanted!r}: {outcome.error}")
+            return refuse(1, f"Nothing was changed: '{wanted}' could not be registered "
+                             f"({outcome.error}), and a site is only renamed to a name "
+                             "that is registered.", site_renamed=False)
     else:
-        renaming = bool(rename_admin and old_name and old_name != wanted
-                        and setup_logic.validate_onionname(wanted)[0])
-        if renaming:
-            check = setup_logic.check_admin_rename(old_name, wanted, docker=docker, log=log)
-            if not check.ok:
-                error = (f"Nothing was changed: the WordPress admin cannot be renamed to "
-                         f"'{wanted}' ({check.error}). The onionname is still '{old_name}'.")
-                log(f"onionname: {wanted!r} not registered: the admin's rename would fail: "
-                    f"{check.error}")
-                if json_output:
-                    print(json.dumps({"ok": False, "error": error, "name": old_name,
-                                      "admin_renamed": False}), file=out)
-                else:
-                    print(f"ERROR: {error}", file=sys.stderr)
-                return 1
         outcome = register_onionname(name, paths, docker, os_name, log, registrar=registrar)
     if outcome.status == "unsaved":
         print(f"ERROR: {outcome.error}", file=sys.stderr)
@@ -666,30 +743,52 @@ def onionname_set(name, paths, docker, os_name, log, *, json_output=False, out=N
                 print("Suggestions: " + ", ".join(outcome.suggestions), file=out)
         return 2
 
-    renamed, rename_error, was = None, "", ""
     if renaming:
-        result = setup_logic.rename_wp_user(old_name, outcome.name, docker=docker, log=log)
-        renamed, was = result.ok, result.login or check.login
-        if not renamed:
-            rename_error = (f"The onionname is now '{outcome.name}', but the WordPress admin "
-                            f"{repr(was) + ' ' if was else ''}was not renamed: {result.error}")
+        # Registered, nothing recorded yet (save=False; the note is the
+        # address it was registered for).
+        address = outcome.note
+        result = setup_logic.rename_site(owner, wanted, docker=docker, log=log,
+                                         onion_addr=address)
+        saved = ""
+        if result.ok:
+            try:
+                _save_onionname(paths, log, wanted, address, True)
+                log(f"onionname: {wanted!r} registered for {address}")
+            except (ValueError, OSError) as e:
+                saved = str(e)
+        if not result.ok:
+            # WordPress still has the old name: the new one goes back.
+            released = False
+            try:
+                released = registrar is not None and registrar.release(wanted, address).ok
+            except Exception as e:
+                log(f"onionname: releasing {wanted!r} failed: {e}")
+            log(f"onionname: {wanted!r} " + ("released again" if released else
+                "could not be released (onionpress onionname release does it)"))
+            return refuse(1, f"The site was not renamed: {result.error}. It is still "
+                             f"'{owner}'." + ("" if released else
+                             f" '{wanted}' stays registered for this address: "
+                             f"onionpress onionname release {wanted} gives it back."),
+                          site_renamed=False)
+        if saved:
+            return refuse(2, f"The site is now '{wanted}', but the config could not be "
+                             f"written: {saved}", name=wanted, site_renamed=True)
+
     record = onionname_record(paths.config_file)
     if json_output:
-        answer = {"ok": not rename_error, **record, "note": outcome.note}
-        if renamed is not None:
-            answer["admin_renamed"] = renamed
-            if was:
-                answer["admin_login_was"] = was
-        if rename_error:
-            answer["error"] = rename_error
+        answer = {"ok": True, **record, "note": outcome.note if not renaming else ""}
+        if renaming:
+            answer["site_renamed"] = True
+            answer["site_name_was"] = owner
         print(json.dumps(answer), file=out)
     else:
         if outcome.status == "registered":
             print(f"Registered '{outcome.name}': {record['url']}", file=out)
+        elif outcome.status == "kept":
+            print(f"'{outcome.name}' is registered. {outcome.note}", file=out)
         else:
             print(f"Recorded '{outcome.name}'. {outcome.note}", file=out)
-        if renamed:
-            print(f"The WordPress admin is now '{outcome.name}'.", file=out)
-        elif rename_error:
-            print(f"ERROR: {rename_error}", file=sys.stderr)
-    return 1 if rename_error else 0
+        if renaming:
+            print(f"The site moved from /{owner}/ to /{outcome.name}/ and the WordPress "
+                  f"login '{owner}' is now '{outcome.name}'.", file=out)
+    return 0

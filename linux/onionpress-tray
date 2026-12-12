@@ -1019,7 +1019,8 @@ class SetupDialog:
 
         sub = Gtk.Label(label=(
             "Choose a username and password for your WordPress account. "
-            "You can change these later from the dashboard."))
+            "The username is also your site's name and path (/username/) and "
+            "cannot be changed later; the password can, from the dashboard."))
         sub.set_line_wrap(True)
         sub.set_xalign(0)
         box.add(sub)

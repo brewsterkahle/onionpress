@@ -1015,13 +1015,18 @@ class TestOnionname(unittest.TestCase):
     def config(self, **kw):
         return {"status": {"config": kw}}
 
-    def test_a_collision_can_be_declined_for_good(self):
+    def test_a_collision_offers_the_sites_rename_or_none(self):
         p = ui_client.onionname_prompt("alice", ["alice-2", "alice-blog"])
         self.assertEqual(p.title, "The onionname 'alice' is already taken")
-        self.assertEqual((p.use, p.other), ("Use This Name", "Don't Register a Name"))
+        self.assertEqual((p.use, p.other), ("Rename the Site", "Keep the Site as It Is"))
         self.assertIn("alice-2, alice-blog", p.body)
         self.assertIn("stops asking", p.body)
         self.assertIn(ui_client.ONIONNAME_MENU_TITLE, p.body)
+        # What the name is, and what the rename costs.
+        self.assertIn("its path is /alice/ and you log in as 'alice'", p.body)
+        self.assertIn("fixed once it is set up", p.body)
+        self.assertIn("Links to /alice/ stop working", p.body)
+        self.assertFalse(hasattr(p, "rename_label"), "the login is never renamed alone")
 
     def test_the_field_starts_as_the_current_name(self):
         """To edit, never a suggestion; unchanged it is the name just
@@ -1036,25 +1041,44 @@ class TestOnionname(unittest.TestCase):
         self.assertFalse(usable("bob", "bob", "menu-taken"))
         self.assertFalse(usable("", "alice", "menu"))
         self.assertTrue(usable("alice-blog", "alice", "collision"))
-        # From the menu the recorded name is a fair retry.
+        # From the menu the site's own name is a fair retry.
         self.assertTrue(usable("alice", "alice", "menu"))
 
-    def test_the_login_rename_is_asked_never_assumed(self):
-        p = ui_client.onionname_prompt("alice", [])
-        self.assertEqual(p.rename_label,
-                         "Also rename my WordPress login from 'alice' to the new name")
-        # No WordPress login yet during setup, and after a second taken
-        # name from the menu *name* is not the login.
-        self.assertEqual(ui_client.onionname_prompt("alice", [], context="setup").rename_label, "")
-        self.assertEqual(ui_client.onionname_prompt("bob", [], context="menu-taken").rename_label, "")
+    def test_the_setup_says_the_name_is_for_good(self):
+        p = ui_client.onionname_prompt("alice", [], context="setup")
+        self.assertIn("fixed once the site is set up", p.body)
+        self.assertEqual((p.use, p.other), ("Use This Name", "Decide Later"))
+        self.assertNotIn("rename", p.body.lower())
+
+    def test_every_setup_form_says_the_name_cannot_be_changed(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+        def read(*parts):
+            with open(os.path.join(root, *parts), encoding="utf-8") as f:
+                return f.read()
+        window = read("src", "onionpress", "setup_window.py")
+        self.assertIn('USER_HELP = "Also your site\'s path and WordPress login. '
+                      'It cannot be changed later."', window)
+        self.assertIn("USER_HELP, font=", window)
+        self.assertIn("cannot be changed later; the password can", read("linux", "onionpress-tray"))
+        self.assertIn("Usernames cannot be changed later.",
+                      read("src", "onionpress", "onion_proxy.py"))
+
+    def test_the_menu_tries_the_name_again_or_renames_the_site(self):
+        p = ui_client.onionname_prompt("alice", [], context="menu")
+        self.assertEqual(p.title, "Choose an onionname")
+        self.assertIn("try registering 'alice' again", p.body)
+        self.assertIn("moves the site from /alice/", p.body)
+        # A second taken name: the site's name is still the site's.
+        p = ui_client.onionname_prompt("bob", ["bob-2"], context="menu-taken", site="alice")
+        self.assertIn("your site is still 'alice'", p.body)
+        self.assertEqual((p.prefill, p.use), ("bob", "Rename the Site"))
 
     def test_the_other_button_by_context(self):
         other = {c: ui_client.onionname_prompt("alice", [], context=c).other
                  for c in ("collision", "setup", "menu", "menu-taken")}
-        self.assertEqual(other, {"collision": "Don't Register a Name", "setup": "Decide Later",
+        self.assertEqual(other, {"collision": "Keep the Site as It Is", "setup": "Decide Later",
                                  "menu": "Cancel", "menu-taken": "Cancel"})
-        self.assertEqual(ui_client.onionname_prompt("alice", [], context="menu").title,
-                         "Choose an onionname")
 
     def test_the_dialog_says_its_time_limit_then_counts_down(self):
         note = ui_client.onionname_timeout_note
@@ -1100,14 +1124,12 @@ class TestOnionname(unittest.TestCase):
 
     def test_what_a_chosen_name_says(self):
         n = ui_client.onionname_set_notice(
-            {"ok": True, "name": "bobby", "registered": True, "url": "http://x.onion/bobby/"},
-            "alice")
-        self.assertEqual(n.title, "'bobby' Is Registered")
-        self.assertIn("http://x.onion/bobby/", n.body)
-        self.assertIn("still 'alice'", n.body)
+            {"ok": True, "name": "alice", "registered": True, "url": "http://x.onion/alice/"})
+        self.assertEqual((n.title, n.body), ("'alice' Is Registered", "http://x.onion/alice/"))
         n = ui_client.onionname_set_notice(
-            {"ok": True, "name": "bobby", "registered": True, "url": "u", "admin_renamed": True},
-            "alice")
+            {"ok": True, "name": "bobby", "registered": True, "url": "u", "site_renamed": True,
+             "site_name_was": "alice"})
+        self.assertIn("moved from /alice/ to /bobby/", n.body)
         self.assertIn("login is now 'bobby'", n.body)
         n = ui_client.onionname_set_notice(
             {"ok": True, "name": "bobby", "registered": False, "note": "OnionPress keeps trying."})

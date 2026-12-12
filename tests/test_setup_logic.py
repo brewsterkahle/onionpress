@@ -5,6 +5,7 @@ the GTK SetupDialog, Mac SetupWindow, and `onionpress setup` SSH CLI.
 """
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -162,6 +163,24 @@ class TestProvisionInteractiveRouting(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
+        # The setup records the onionname in the data dir's config: with
+        # no data_dir these tests wrote ONIONNAME=alice, unregistered,
+        # into the real ~/.onionpress/config of the machine running them.
+        self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+
+    def test_the_onionname_is_recorded_in_the_data_dir_given(self):
+        with mock.patch("onionpress.setup_logic._wp_is_installed", return_value=False), \
+             mock.patch("onionpress.setup_logic._read_onion_address", return_value="abc.onion"), \
+             mock.patch("onionpress.setup_logic.install_fresh_wordpress", return_value=True):
+            self.assertTrue(setup_logic.provision_interactive(self.tmpdir, docker=FakeDocker()))
+        with open(os.path.join(self.tmpdir, "config")) as f:
+            self.assertIn("ONIONNAME=alice\n", f.read())
+
+    def test_a_data_dir_is_required(self):
+        # No default: a caller that forgot it must not reach ~/.onionpress.
+        with self.assertRaises(TypeError):
+            setup_logic.provision_interactive(docker=FakeDocker())
 
     def test_routes_to_install_fresh_when_wp_not_installed(self):
         with mock.patch(
@@ -176,7 +195,7 @@ class TestProvisionInteractiveRouting(unittest.TestCase):
             "onionpress.setup_logic.provision_existing_wordpress",
             return_value=True,
         ) as m_existing:
-            ok = setup_logic.provision_interactive(docker=FakeDocker())
+            ok = setup_logic.provision_interactive(self.tmpdir, docker=FakeDocker())
         self.assertTrue(ok)
         m_fresh.assert_called_once()
         m_existing.assert_not_called()
@@ -194,7 +213,7 @@ class TestProvisionInteractiveRouting(unittest.TestCase):
             "onionpress.setup_logic.provision_existing_wordpress",
             return_value=True,
         ) as m_existing:
-            ok = setup_logic.provision_interactive(docker=FakeDocker())
+            ok = setup_logic.provision_interactive(self.tmpdir, docker=FakeDocker())
         self.assertTrue(ok)
         m_existing.assert_called_once()
         m_fresh.assert_not_called()
