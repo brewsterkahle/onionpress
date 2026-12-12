@@ -1228,6 +1228,22 @@
   unreadable registry is held, never abandoned. Never downgrade OnionHome
   across this change.
 
+## Names That Never Went Live Expire; No Name Changes Hands
+- **A name expires only when its site never went live**
+  (`onionnames.run_expiry_pass`, OnionHome's `start_expiry_thread`): no
+  `live_at`, `NAME_GRACE_DAYS` (30) since the owner last asked for it
+  (`last_seen_at`, renewed by an idempotent register), and
+  `NAME_CONFIRM_DAYS` (14) of definite "no" answers (the hub's
+  `GET /status/<address>` 404 and the site's `/<name>/` not a 2xx). A hub
+  that cannot be asked is never a "no"; a name once seen live (hub row of
+  any status, or the page served) is kept for good; the brands' own names
+  are never checked. `ONIONHOME_EXPIRE_UNUSED_NAMES=no` only logs.
+- **An expired name is a tombstone**: `lookup_name` finds nothing,
+  every other address gets "taken", it counts against
+  `MAX_NAMES_PER_ADDRESS`, only its own address takes it back
+  (`register_name`) or releases it. A restore carries the lifecycle
+  columns (`onionhome-registry-migrate.py`). `tests/test_onionname_expiry.py`.
+
 ## No Message Channel From the Hub (removed 2026-10-25)
 - The healthcheck service is GET-only and nothing shows hub messages to the
   owner. A future hub→owner channel must be signed and designed for it.

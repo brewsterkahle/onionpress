@@ -183,9 +183,12 @@ class TestRestoreNameRegistry(unittest.TestCase):
     def test_rows_that_fail_the_checks_and_foreign_schema_are_left_out(self):
         self._live()
         _make_registry(self.src, extra_sql=(
-            "INSERT INTO onionnames VALUES ('a b', 'a b', '%s', 'x', NULL)" % ALICE,
-            "INSERT INTO onionnames VALUES ('carol', 'carol', 'carol.onion', 'x', NULL)",
-            "INSERT INTO onionnames VALUES ('mallory\n', 'mallory\n', '%s', 'x', NULL)"
+            "INSERT INTO onionnames (name_lower, name, onionaddress, "
+            "registered_at, last_seen_at) VALUES ('a b', 'a b', '%s', 'x', NULL)" % ALICE,
+            "INSERT INTO onionnames (name_lower, name, onionaddress, "
+            "registered_at, last_seen_at) VALUES ('carol', 'carol', 'carol.onion', 'x', NULL)",
+            "INSERT INTO onionnames (name_lower, name, onionaddress, "
+            "registered_at, last_seen_at) VALUES ('mallory\n', 'mallory\n', '%s', 'x', NULL)"
             % MALLORY,
             "CREATE TABLE extra (x)",
             "CREATE TRIGGER t AFTER INSERT ON onionnames BEGIN DELETE FROM onionnames; END",
