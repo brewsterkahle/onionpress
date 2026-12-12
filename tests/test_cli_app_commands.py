@@ -245,6 +245,41 @@ class TestLogs(Sandbox):
         self.assertEqual(rc, 1)
         self.assertIn("No launcher log yet", self.err.getvalue())
 
+    def test_all_is_every_log_as_one(self):
+        self._write("onionpress.log", ["[2026-12-11 18:33:27] ERROR: Docker daemon not ready"])
+        self._write("logs/menubar-2026-12-11-001.log",
+                    ["[2026-12-11 18:33:21] launcher: onionpress start",
+                     "[2026-12-11 18:33:28] onionpress start failed (rc=1)"])
+        rc = app_commands.logs_command(self.paths, FakeDocker(), "macos", "all", out=self.out)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.out.getvalue().splitlines(), [
+            "menubar | [2026-12-11 18:33:21] launcher: onionpress start",
+            "launcher| [2026-12-11 18:33:27] ERROR: Docker daemon not ready",
+            "menubar | [2026-12-11 18:33:28] onionpress start failed (rc=1)"])
+
+    def test_all_with_no_log_fails(self):
+        rc = app_commands.logs_command(self.paths, FakeDocker(), "linux", "all", out=self.out)
+        self.assertEqual(rc, 1)
+        self.assertIn("No logs yet", self.err.getvalue())
+
+    def test_all_follows_until_interrupted(self):
+        self._write("onionpress.log", ["[2026-12-11 18:00:00] one"])
+        naps = []
+
+        def nap(seconds):
+            naps.append(seconds)
+            if len(naps) == 2:
+                raise KeyboardInterrupt
+            with open(self.paths.log_file, "a") as f:
+                f.write("[2026-12-11 18:00:05] two\n")
+
+        with mock.patch.object(app_commands.time, "sleep", nap):
+            rc = app_commands.logs_command(self.paths, FakeDocker(), "linux", "all",
+                                           follow=True, out=self.out)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.out.getvalue().splitlines(), [
+            "launcher| [2026-12-11 18:00:00] one", "launcher| [2026-12-11 18:00:05] two"])
+
     def test_follow_runs_tail(self):
         path = self._write("onionpress.log", ["x"])
         with mock.patch.object(app_commands.subprocess, "call", return_value=0) as call:

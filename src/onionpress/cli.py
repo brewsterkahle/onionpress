@@ -1810,9 +1810,13 @@ def _run_address(run):
 def _add_logs(sub, name):
     p = sub.add_parser(
         name,
-        help="Follow the container logs; with --app, --launcher or --web print "
-             "the end of that OnionPress log instead (-n N lines, -f to follow)")
+        help="Follow the container logs; with --all, --app, --launcher or --web print "
+             "the end of the OnionPress logs instead (-n N lines, -f to follow)")
     which = p.add_mutually_exclusive_group()
+    which.add_argument("--all", dest="which", action="store_const", const="all",
+                       help="Every OnionPress log as one: the daemon's, the launcher's, the "
+                            "menu bar's or tray's, each line tagged with its source, in time "
+                            "order (what View Logs shows; the one to send with a bug report)")
     which.add_argument("--app", dest="which", action="store_const", const="app",
                        help="The app's log (the Mac daemon's loops; on Linux onionpress.log)")
     which.add_argument("--launcher", dest="which", action="store_const", const="launcher",
@@ -3015,8 +3019,9 @@ def launcher_help(os_name: str) -> str:
         "                with its /<onionname>/ path; --copy: put it on the clipboard)",
         "  open          Open the site in a browser, logged in: open site | admin |",
         "                settings | onion (the .onion address, in Tor Browser)",
-        "  logs          Tail container logs; logs --app | --launcher | --web prints",
-        "                the end of that OnionPress log (-n N lines, -f to follow)",
+        "  logs          Tail container logs; logs --all prints the end of every",
+        "                OnionPress log as one (the one to send with a bug report);",
+        "                --app | --launcher | --web one of them (-n N lines, -f to follow)",
         "  check-reachability",
         "                Test the site through the independent onionheaven Tor",
         "                client, as the Settings page does (--json)",

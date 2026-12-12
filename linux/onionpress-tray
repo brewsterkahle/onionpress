@@ -67,6 +67,7 @@ from gi.repository import Gtk, GLib, AyatanaAppIndicator3 as AppIndicator, Notif
 # a tray without it is a broken install, not a degraded mode.
 from onionpress import config as _op_config  # noqa: E402
 from onionpress import daemon_client  # noqa: E402
+from onionpress import log_merge  # noqa: E402
 from onionpress import redact  # noqa: E402
 from onionpress import setup_logic as _setup_logic  # noqa: E402  (names and titles only)
 from onionpress import ui_client  # noqa: E402
@@ -440,7 +441,10 @@ def show_recovery_dialog(parent=None):
 
 
 def show_log_viewer(parent=None):
-    log_file = os.path.expanduser("~/.onionpress/onionpress.log")
+    # Every OnionPress log as one (log_merge: the daemon's, the launcher's
+    # onionpress.log, this tray's), each line tagged with its source, in
+    # time order: the menubar's View Logs.
+    tail = log_merge.MergedTail(DATA_DIR, "linux")
     dlg = Gtk.Dialog(
         title="OnionPress logs",
         parent=parent, flags=0,
@@ -463,18 +467,9 @@ def show_log_viewer(parent=None):
     scrolled.add(text_view)
     box.pack_start(scrolled, True, True, 0)
 
-    # Initial load: last 5000 lines. Track byte position so the poller
-    # can append new content incrementally.
-    last_pos = 0
-    try:
-        with open(log_file) as f:
-            f.seek(0, os.SEEK_END)
-            last_pos = f.tell()
-            f.seek(0)
-            lines = f.readlines()[-5000:]
-            buf.set_text("".join(lines))
-    except OSError:
-        buf.set_text(f"(log file {log_file} not found)")
+    # Initial load: the last 5000 lines; the poller appends what the
+    # logs gain.
+    buf.set_text(tail.initial(5000) or f"(no logs yet in {DATA_DIR})")
 
     vadj = scrolled.get_vadjustment()
 
@@ -496,33 +491,19 @@ def show_log_viewer(parent=None):
     GLib.idle_add(scroll_to_end)
 
     def poll() -> bool:
-        nonlocal last_pos
         try:
-            with open(log_file) as f:
-                f.seek(0, os.SEEK_END)
-                end = f.tell()
-                if end < last_pos:
-                    # Log rotated/truncated — reload tail.
-                    f.seek(0)
-                    lines = f.readlines()[-5000:]
-                    buf.set_text("".join(lines))
-                    last_pos = end
-                    GLib.idle_add(scroll_to_end)
-                elif end > last_pos:
-                    # Sticky-tail: snapshot whether we *were* at the
-                    # bottom before mutating the buffer; only re-scroll
-                    # if so. Once the user scrolls up, we stop following
-                    # until they scroll back to the bottom themselves.
-                    follow = is_at_bottom()
-                    f.seek(last_pos)
-                    new = f.read()
-                    last_pos = end
-                    if new:
-                        buf.insert(buf.get_end_iter(), new)
-                        if follow:
-                            GLib.idle_add(scroll_to_end)
+            new = tail.poll()
         except OSError:
-            pass
+            new = ""
+        if new:
+            # Sticky-tail: snapshot whether we *were* at the bottom
+            # before mutating the buffer; only re-scroll if so. Once the
+            # user scrolls up, we stop following until they scroll back
+            # to the bottom themselves.
+            follow = is_at_bottom()
+            buf.insert(buf.get_end_iter(), new)
+            if follow:
+                GLib.idle_add(scroll_to_end)
         return True  # keep polling
 
     timer_id = GLib.timeout_add(500, poll)

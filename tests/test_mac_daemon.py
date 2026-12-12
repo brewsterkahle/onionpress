@@ -1548,7 +1548,9 @@ class TestMenubarIsAView(unittest.TestCase):
     def test_menubar_log_is_its_own(self):
         self.assertIn('RotatingLog(\n            self.logs_dir, "menubar"', self.src)
         self.assertNotIn('_rotating("onionpress")', self.src)
-        self.assertIn('current_log_path(self.logs_dir, "onionpress")', self.methods["view_logs"])
+        # View Logs is one window of every log, read only (log_merge).
+        self.assertIn('MergedTail(self.app_support, "macos")', self.methods["view_logs"])
+        self.assertNotIn("show_for_file", self.methods["view_logs"])
 
 
 class TestLauncherWiring(unittest.TestCase):
