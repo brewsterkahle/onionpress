@@ -800,6 +800,27 @@ class _GtkBackupUI(ui_client.BackupUI):
                 return None, password
             # Empty password: keep the dialog open.
 
+    def ask_static_site(self, facts):
+        return _on_main_thread(lambda: self._ask_static_site(facts))
+
+    def _ask_static_site(self, facts):
+        dlg = Gtk.MessageDialog(
+            parent=self.parent, flags=0,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.NONE,
+            text="Include the static site?",
+        )
+        dlg.format_secondary_text(
+            ui_client.static_site_backup_question(facts) + "\n\n"
+            + ui_client.STATIC_SITE_BACKUP_DETAIL)
+        dlg.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("_Leave Out", Gtk.ResponseType.NO)
+        dlg.add_button("_Include", Gtk.ResponseType.YES)
+        dlg.set_default_response(Gtk.ResponseType.YES)
+        response = _run_dialog(dlg)
+        dlg.destroy()
+        return {Gtk.ResponseType.YES: True, Gtk.ResponseType.NO: False}.get(response)
+
     def choose_output(self, facts):
         # The file the check named (the CLI's backup_filename: address and
         # login in the name, which the restore's password prompt reads).

@@ -82,7 +82,7 @@ COPY onionpress-php-hardening.ini /usr/local/etc/php/conf.d/
 # module are off (the check below fails the build if the module returns).
 # Cloudflare Tunnel visitors now show as cloudflared, as onion visitors
 # show as the tor container.
-RUN a2disconf remoteip && a2dismod remoteip && a2enmod rewrite headers
+RUN a2disconf remoteip && a2dismod remoteip && a2enmod rewrite headers alias env
 COPY onionpress-xmlrpc-block.conf /etc/apache2/conf-available/
 COPY onionpress-log-format.conf /etc/apache2/conf-available/
 # Static reachability target for the app's Tor-network probe (issue #266):
@@ -96,7 +96,12 @@ COPY onionpress-uploads.conf /etc/apache2/conf-available/
 # WordPress's installer (install.php, setup-config.php) answers loopback
 # and the gateway only: never a Tor visitor (issue #464).
 COPY onionpress-install-page.conf /etc/apache2/conf-available/
-RUN a2enconf onionpress-xmlrpc-block onionpress-log-format onionpress-health onionpress-creations onionpress-uploads onionpress-install-page
+# A static site published at the root (`onionpress site publish`): served
+# from its own volume, PHP off; inert until one is published. The folder
+# is www-data's so the volume first mounted there is too.
+COPY onionpress-static-site.conf /etc/apache2/conf-available/
+RUN mkdir -p /var/lib/onionpress-site && chown www-data:www-data /var/lib/onionpress-site
+RUN a2enconf onionpress-xmlrpc-block onionpress-log-format onionpress-health onionpress-creations onionpress-uploads onionpress-install-page onionpress-static-site
 # A conf Apache rejects would take every site down at the next image pull;
 # fail the build instead. The php_module check keeps the creations and
 # uploads confs' `php_admin_flag engine off` from being skipped silently by

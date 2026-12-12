@@ -761,6 +761,47 @@
   qlmanage renders into a private temp folder.
   `tests/test_creations_thumbnails.py`.
 
+## A Static Site Is the Host's to Publish (`onionpress site`)
+- An advanced feature with no setup step, menu item, Settings page field
+  or config key: nothing changes until `onionpress site publish DIR`
+  (`static_site.py`; docs/STATIC-SITES.md). The static site takes `/` and
+  the paths it holds; WordPress keeps `/wp-*`, `/<onionname>/` and the
+  rest (`onionpress-static-site.conf`, inert without a `current` link).
+- **The intake is the CLI, never WordPress**: no plugin, REST route or
+  request file publishes a site. `scan` checks the folder on the host
+  (plain files only, nothing followed, dot-names left out, no `wp-*` /
+  `index.php` / script extension, no top-level name of a WordPress site
+  or user; WordPress not answering is a refusal, not "no names") and the
+  files go in as www-data to the `onionpress-site-data` volume, which
+  only the wordpress service mounts. `onionname set` refuses a name the
+  live site would hide (`hidden_by_site`).
+- Published files are never run (PHP off, `AllowOverride None`) and are
+  sandboxed off WordPress's origin (CSP `sandbox` without
+  `allow-same-origin`) unless that publish said `--unsandboxed`.
+  `tests/test_static_site.py`, `tests/test_static_site_conf.py` (the
+  conf under Apache with the multisite .htaccess).
+- **The Wayback sweep archives its pages from the publish's list**:
+  `write_tar` ends with the HTML pages and each file's sha256, unpacked
+  as `pages.json` beside the generation (at most `MAX_WAYBACK_PAGES`);
+  the plugin reads the live generation's (`onionpress_wayback_static_pages`,
+  every entry held to its shape) and runs them through the one sweep
+  iteration, state in the network option `op_wayback_static_state`; an
+  unchanged page is not archived again. No second submit or poll path.
+  `tests/test_static_site_wayback.py`.
+- **A backup takes the static site only on the owner's word**:
+  `backup --static-site yes|no`; not said, `--check --json`'s
+  `static_site` has the UI ask (`BackupUI.ask_static_site`, worded once by
+  `ui_client.static_site_backup_question`), a terminal is asked, and a
+  run that can ask nobody takes it and says so. The copy is read as
+  www-data and staged as plain files (`backup.stage_static_site`,
+  metadata `static_site`); a restore publishes it through
+  `static_site.publish(restoring=True)` (every check on the folder; never
+  a failed restore, a WARNING instead). **Never through WordPress**: the
+  page's backup is `include_static_site=False` and its restore
+  `static_site_too=False`. `TestBackup` in `tests/test_static_site.py`,
+  `TestCmdBackupStaticSite` in `tests/test_cli_commands.py`,
+  `TestPlanBackup` in `tests/test_ui_client.py`.
+
 ## Follow Requests Stay Off the Container Network
 - **Never call `wp_remote_*`/`fetch_feed` directly for a follow**: use
   `onionpress_follow_remote_get/_head/_fetch_feed` (URL shape check, no DNS

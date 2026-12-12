@@ -108,7 +108,7 @@ OPTIONS = {
                  'onionpress.redact',
                  'onionpress.auto_login',
                  'onionpress.splash_tips',
-                 'onionpress.wp_files',
+                 'onionpress.wp_files', 'onionpress.static_site',
                  'onionpress.confirm', 'onionpress.handle_action',
                  'onionpress.uninstall',
                  'onionpress.wordpress_egress',

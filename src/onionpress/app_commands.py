@@ -558,23 +558,34 @@ def onionname_set(name, paths, docker, os_name, log, *, json_output=False, out=N
     from . import setup_logic
     out = out or sys.stdout
     old_name = onionname_of(paths.config_file)
+    from . import static_site
     wanted = (name or "").strip()
-    renaming = bool(rename_admin and old_name and old_name != wanted
-                    and setup_logic.validate_onionname(wanted)[0])
-    if renaming:
-        check = setup_logic.check_admin_rename(old_name, wanted, docker=docker, log=log)
-        if not check.ok:
-            error = (f"Nothing was changed: the WordPress admin cannot be renamed to "
-                     f"'{wanted}' ({check.error}). The onionname is still '{old_name}'.")
-            log(f"onionname: {wanted!r} not registered: the admin's rename would fail: "
-                f"{check.error}")
-            if json_output:
-                print(json.dumps({"ok": False, "error": error, "name": old_name,
-                                  "admin_renamed": False}), file=out)
-            else:
-                print(f"ERROR: {error}", file=sys.stderr)
-            return 1
-    outcome = register_onionname(name, paths, docker, os_name, log, registrar=registrar)
+    renaming = False
+    if static_site.hidden_by_site(wanted, paths.data_dir):
+        # The published static site answers /NAME/: the name's WordPress
+        # site would be hidden behind it. Refused before anything is asked.
+        outcome = OnionnameOutcome(
+            "invalid", wanted, [], "",
+            f"The static site published at the root has a /{wanted}/ "
+            "of its own, which would hide this name's site. Pick another name, "
+            "or publish the static site without that folder.")
+    else:
+        renaming = bool(rename_admin and old_name and old_name != wanted
+                        and setup_logic.validate_onionname(wanted)[0])
+        if renaming:
+            check = setup_logic.check_admin_rename(old_name, wanted, docker=docker, log=log)
+            if not check.ok:
+                error = (f"Nothing was changed: the WordPress admin cannot be renamed to "
+                         f"'{wanted}' ({check.error}). The onionname is still '{old_name}'.")
+                log(f"onionname: {wanted!r} not registered: the admin's rename would fail: "
+                    f"{check.error}")
+                if json_output:
+                    print(json.dumps({"ok": False, "error": error, "name": old_name,
+                                      "admin_renamed": False}), file=out)
+                else:
+                    print(f"ERROR: {error}", file=sys.stderr)
+                return 1
+        outcome = register_onionname(name, paths, docker, os_name, log, registrar=registrar)
     if outcome.status == "unsaved":
         print(f"ERROR: {outcome.error}", file=sys.stderr)
         return 2
