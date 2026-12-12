@@ -716,8 +716,25 @@ setup_bundled_plugins() {
 # a start without these flags would give it Colima's defaults: the whole
 # home folder mounted, 100 GiB of disk. On an existing VM Colima keeps
 # the backend, mount type and architecture it was created with.
+#
+# The diffdisk cap is set when the VM is created and never again (issue
+# #230; config.VM_CREATION_ONLY). On a VM that already exists, --disk is
+# the size of its diffdisk, not $3: Colima saves --disk into its config
+# and, given less than the VM has, tries to shrink the disk, which Lima
+# refuses ("diffDisk: Shrinking is currently unavailable"), so the VM
+# never starts again — the 100 GiB VMs made before the 20 GiB cap, sent
+# through the socket recovery or install_docker. Passing the real size
+# also repairs a Colima config an earlier launcher left at the smaller cap.
 colima_start_with_vm_settings() {
     local cpu="$1" memory="$2" disk="$3"
+    local diffdisk="$COLIMA_HOME/_lima/colima/diffdisk" bytes
+    if [ -f "$diffdisk" ]; then
+        bytes=$(stat -f %z "$diffdisk" 2>/dev/null || stat -c %s "$diffdisk" 2>/dev/null || echo 0)
+        if [ "$bytes" -ge 1073741824 ] 2>/dev/null; then
+            disk=$(( bytes / 1073741824 ))
+            log "The VM exists with a ${disk}GB diffdisk: starting it at that size"
+        fi
+    fi
     if [ "$VM_ARCH" = "aarch64" ]; then
         # Apple Silicon: use VZ backend (Virtualization.framework)
         "$BIN_DIR/colima" start \

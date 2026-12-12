@@ -375,6 +375,36 @@ portForwards:
         start = next(c for c in calls if c.startswith("colima start"))
         self.assertIn("--cpu 3 --memory 5 --disk 100", start)
 
+    # --- an existing VM keeps its diffdisk (no shrink) -----------------------
+
+    # A sparse diffdisk the size Lima made it; nothing is written.
+    EXISTING_DISK = ('mkdir -p "$COLIMA_HOME/_lima/colima"\n'
+                     'python3 -c "import sys; open(sys.argv[1], \'wb\').truncate(100*1024**3)" '
+                     '"$COLIMA_HOME/_lima/colima/diffdisk"\n')
+
+    def test_recovery_restarts_an_existing_vm_at_its_own_disk_size(self):
+        # A 100 GiB VM made before the 20 GiB cap: --disk 20 would make
+        # Colima try to shrink it, which Lima refuses, and the VM never
+        # starts again.
+        _, calls, logged, _, _ = self._run(self.EXISTING_DISK + self.WAIT,
+                                           lima_yaml=self.FOREIGN_YAML)
+        start = next(c for c in calls if c.startswith("colima start"))
+        self.assertIn("--cpu 2 --memory 2 --disk 100 ", start)
+        self.assertNotIn("--disk 20 ", start)
+        self.assertIn("The VM exists with a 100GB diffdisk", logged)
+
+    def test_install_on_an_existing_vm_does_not_shrink_its_disk(self):
+        rc, calls, logged, _, _ = self._run(self.EXISTING_DISK + self.INSTALL, prologue=True)
+        self.assertEqual(rc, "0", logged)
+        start = next(c for c in calls if c.startswith("colima start"))
+        self.assertIn("--disk 100 ", start)
+
+    def test_a_vm_disk_config_does_not_resize_an_existing_vm(self):
+        _, calls, _, _, _ = self._run(self.EXISTING_DISK + self.WAIT,
+                                      lima_yaml=self.FOREIGN_YAML, config="VM_DISK=50\n")
+        start = next(c for c in calls if c.startswith("colima start"))
+        self.assertIn("--disk 100 ", start)
+
     def test_gives_up_when_the_forward_stays_foreign(self):
         rc, calls, logged, _, _ = self._run(self.WAIT, lima_yaml=self.FOREIGN_YAML,
                                             colima_start="noop")
