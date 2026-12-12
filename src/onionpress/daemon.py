@@ -230,6 +230,58 @@ def run_daemon_command(sub, paths, log, *, launcher_script="", json_output=False
 # The daemon
 # ---------------------------------------------------------------------------
 
+def _listening_pids(port, run=None):
+    """PIDs of the caller's own processes listening on TCP *port* (lsof
+    sees no other account's), [] when none or lsof did not answer."""
+    run = run or subprocess.run
+    try:
+        r = run(["lsof", "-nP", f"-iTCP:{int(port)}", "-sTCP:LISTEN", "-t"],
+                capture_output=True, text=True, timeout=5,
+                encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+    pids = []
+    for tok in (getattr(r, "stdout", None) or "").split():
+        if tok.isdigit():
+            pids.append(int(tok))
+    return pids
+
+
+def _command_line(pid, run=None):
+    run = run or subprocess.run
+    try:
+        r = run(["ps", "-o", "command=", "-p", str(int(pid))],
+                capture_output=True, text=True, timeout=5,
+                encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    if getattr(r, "returncode", 1) != 0:
+        return ""
+    return (r.stdout or "").strip()
+
+
+def held_by_own_lima_forward(port, colima_home, run=None):
+    """True when every listener on *port* that lsof can see is this
+    install's own Colima/Lima forward (`ssh: <colima_home>/_lima/colima/
+    ssh.sock [mux]`, `limactl hostagent … <colima_home>/_lima/…`), and
+    there is at least one. Another Lima VM forwarding the same port, any
+    other program, or a holder lsof cannot see (another account's) is
+    not ours."""
+    pids = _listening_pids(port, run=run)
+    if not pids:
+        return False
+    lima_dirs = {os.path.join(colima_home, "_lima") + os.sep}
+    try:
+        lima_dirs.add(os.path.join(os.path.realpath(colima_home), "_lima") + os.sep)
+    except OSError:
+        pass
+    for pid in pids:
+        cmd = _command_line(pid, run=run)
+        if not cmd or not any(d in cmd for d in lima_dirs):
+            return False
+    return True
+
+
 class Daemon(PortAttributes):
     """The loops. One instance per process; `run()` blocks until TERM."""
 
@@ -787,17 +839,27 @@ class Daemon(PortAttributes):
 
     def check_port_conflict(self):
         """Ports bound by something else while our containers are not up:
-        [ports], reported in the state for the menubar's dialog."""
+        [ports], reported in the state for the menubar's dialog.
+
+        The bind test finds a port held by anyone (another account's
+        process included, which lsof cannot see). On a Mac a busy port
+        held only by this install's own Colima forward (Lima's ssh mux or
+        hostagent, which keep the forwarded ports while the containers
+        are stopped or merely slow to answer) is not a conflict: lsof
+        sees the caller's own processes, so it can name ours, and a
+        holder it cannot see stays a conflict."""
         import socket
         in_use = []
         for port in (self.wp_port, self.socks_port, self.proxy_port):
             try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(1)
-                s.bind(("127.0.0.1", port))
-                s.close()
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.settimeout(1)
+                    s.bind(("127.0.0.1", port))
             except OSError:
                 in_use.append(port)
+        if in_use and self.os_name != OS.LINUX and self.colima_home:
+            in_use = [p for p in in_use
+                      if not held_by_own_lima_forward(p, self.colima_home)]
         return in_use
 
     def _log_version_info(self):
@@ -1113,7 +1175,12 @@ class Daemon(PortAttributes):
                 # The stopped status (the host copy, the state file's
                 # "status"); nothing goes into a volume that is down.
                 self.write_status_to_volume()
-                if self.runtime_ready:
+                if containers is None:
+                    # Docker did not answer (a timeout, a busy VM): the
+                    # stack may well be up and holding its own ports, so
+                    # a bind test says nothing. No dialog on a blip.
+                    self.port_conflict = []
+                elif self.runtime_ready:
                     self.port_conflict = self.check_port_conflict()
                     if self.port_conflict and not self._port_conflict_logged:
                         self.log("Port conflict: ports "
