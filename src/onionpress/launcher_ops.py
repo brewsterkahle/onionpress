@@ -44,7 +44,7 @@ from .ports import get_running_wp_port  # noqa: F401  (moved there, #482)
 # same image the rest of a locally built stack uses.
 DEFAULT_TOR_IMAGE = os.environ.get(
     "ONIONPRESS_TOR_IMAGE",
-    "ghcr.io/brewsterkahle/onionpress-tor:latest@sha256:1f2e3013bfc1dcdd1eae713f1bfe19837bf467642495999bd6a0f48c273467bd",
+    "ghcr.io/brewsterkahle/onionpress-tor:latest@sha256:35a37dd6270f03dc96a7bb6eb12ee59f93ef26941bfc0903343cc14edae5493f",
 )
 
 # How the menubar, the tray, scrub and the launchers hand a backup password

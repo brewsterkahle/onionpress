@@ -9,6 +9,73 @@ has none.
 Each section's heading is `## X.Y.Z — YYYY-MM-DD`. Full lists of changes are
 on each [GitHub release](https://github.com/brewsterkahle/onionpress/releases).
 
+## 2.8.0 — 2026-12-12
+
+A folder of plain files can now be published at the root of the address,
+the Mac app's logs are read in one window, and several onionname and
+start problems are fixed. Fresh tor and WordPress images ship with it.
+
+### What to do
+- Nothing is required. Update as usual (`onionpress update`, or Check
+  for Updates in the menu); the first start pulls the new images.
+
+### Highlights
+- **A static site at the root of the address** (#592), for people who
+  want it: `onionpress site publish DIR` puts a folder of plain files
+  (Hugo, Jekyll, a mirror, hand-written pages) at `/`, while WordPress
+  keeps `/wp-admin`, your onionname's site and everything else.
+  `site status`, `site rollback` and `site remove` go with it; the three
+  newest publishes are kept. The files are never run as PHP and are
+  served sandboxed, the Wayback sweep archives their pages, and a backup
+  asks whether to take a copy. Nothing changes for an install that never
+  publishes one. See `docs/STATIC-SITES.md`.
+- **Every log in one place** (#593). View Logs in the Mac menu, the
+  Linux tray's log window and `onionpress logs --all` show the daemon's
+  log, the launcher's, the app's and the tray's or menubar's as one,
+  ordered by time, each line tagged with where it came from. A failed
+  start's reason used to be in a different file from the one people
+  sent.
+- **Mac: a start no longer fails because two starts raced** (#593). The
+  app started the VM when it opened, and the menu bar ran a second start
+  after three minutes whether or not the first was done; the second one
+  failed at once. A later start now waits for the first.
+- **Mac: no "Cannot Start — port already in use" for OnionPress's own
+  ports** (#590). When Docker was slow to answer, the daemon took the
+  running site's own port forward for another program and showed the
+  dialog while the site was up.
+
+### Also in this release
+- **A taken onionname is asked about once** (#591). The dialog came back
+  on every start, sometimes twice, and its default button renamed the
+  admin login without saying so. It now explains what an onionname is,
+  leaves the field empty, offers the login rename as an unticked box,
+  and "Don't Register a Name" is remembered (`onionpress onionname
+  skip`). "Choose an Onionname…" in the menu picks one later.
+- **Changing the onionname after a collision renames the admin
+  WordPress really has** (#595), and checks that it can before anything
+  is registered: a rename that cannot be done changes nothing and says
+  why. `onionpress onionname release NAME` gives back a spare name.
+- Mac: a new install's VM gets 2 GB of memory wherever a default still
+  said 1 GB (#595).
+- Images: the tor image is rebuilt on the current Onimages base, the
+  WordPress image on WordPress 7.1.5, and autoheal is re-pinned to its
+  current build. Sites stay on the WordPress 7.1 branch; 7.2 (released
+  2026-12-11) comes with a later release, once it is tested here.
+
+### OnionHeaven hub and OnionHome operators
+- **OnionHome expires names whose sites never went live** (#594). Setup
+  registers a name before WordPress is installed, so some names pointed
+  at sites that never came to be. A name is kept for good once the hub
+  knows its address or the site serves the name's page. One that was
+  never live expires after 30 days without its owner asking for it and
+  14 days of definite "no" answers; a hub that cannot be asked is never
+  a "no", so nothing expires in the first 14 days after this update. An
+  expired name changes hands to nobody: only its own address can take it
+  back or release it. `ONIONHOME_EXPIRE_UNUSED_NAMES=no` keeps the
+  checks but only logs.
+- As before: take a backup and note the registry and name counts before
+  updating, compare them afterwards, and never downgrade.
+
 ## 2.7.0 — 2026-11-18
 
 Linux now runs the same background daemon as the Mac, and both apps hand
