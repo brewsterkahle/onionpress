@@ -2,11 +2,13 @@
 """Which host addresses the stack's published ports listen on.
 
 Two ports are published: WordPress (ONIONPRESS_WP_PORT) and Tor's SOCKS port
-(ONIONPRESS_SOCKS_PORT). WordPress's reach is a setting: the Linux launcher
-binds it to every interface by default, so a headless Pi can be set up from
-another device on the LAN, and ONIONPRESS_BIND_HOST=127.0.0.1 in
-~/.onionpress/config keeps it on the machine. Tor's SOCKS port is for this
-machine only, on every platform, and is not a setting.
+(ONIONPRESS_SOCKS_PORT). WordPress's reach is a setting, off by default: the
+Linux launcher binds it to this machine only, and LAN_ACCESS=yes in
+~/.onionpress/config (`onionpress config set LAN_ACCESS yes`) binds it to
+every interface, so a headless Pi can be managed from another device on the
+LAN. ONIONPRESS_BIND_HOST (hand-edit only) names one address and wins.
+Tor's SOCKS port is for this machine only, on every platform, and is not a
+setting.
 
 Until this was split, both ports followed ONIONPRESS_BIND_HOST, the config key
 the launcher's comment documented was never read (only the environment
@@ -236,18 +238,41 @@ class TestBindHostResolution(unittest.TestCase):
         self.assertEqual([], leftovers, "a config value was executed")
         return result.stdout, result.stderr
 
-    def test_default_is_every_interface(self):
-        self.assertEqual("0.0.0.0", self._resolve()[0])
+    def test_default_is_this_machine_only(self):
+        self.assertEqual("127.0.0.1", self._resolve()[0])
 
     def test_config_without_the_key_survives_set_e(self):
-        self.assertEqual("0.0.0.0", self._resolve("ADDRESS_PREFIX=op2\n")[0])
+        self.assertEqual("127.0.0.1", self._resolve("ADDRESS_PREFIX=op2\n")[0])
+
+    def test_lan_access_yes_is_every_interface(self):
+        self.assertEqual("0.0.0.0", self._resolve("ADDRESS_PREFIX=op2\nLAN_ACCESS=yes\n")[0])
+        self.assertEqual("0.0.0.0", self._resolve('LAN_ACCESS="yes" \n')[0])
+
+    def test_only_yes_opens_the_lan(self):
+        """An opt-in: a typo, an empty value or a commented line is off, and
+        nothing in the value is run."""
+        for value in ("no", "", "YES", "true", "1", "on", "yes please", "0.0.0.0",
+                      "$(touch PWNED)", "`touch PWNED`"):
+            with self.subTest(value=value):
+                out, stderr = self._resolve(f"LAN_ACCESS={value}\n")
+                self.assertEqual("127.0.0.1", out)
+                self.assertEqual("", stderr)
+        self.assertEqual("127.0.0.1", self._resolve("#LAN_ACCESS=yes\n")[0])
+
+    def test_a_named_bind_host_wins_over_lan_access(self):
+        self.assertEqual("127.0.0.1", self._resolve(
+            "LAN_ACCESS=yes\nONIONPRESS_BIND_HOST=127.0.0.1\n")[0])
+        self.assertEqual("10.0.0.5", self._resolve(
+            "LAN_ACCESS=no\nONIONPRESS_BIND_HOST=10.0.0.5\n")[0])
+        self.assertEqual("127.0.0.1", self._resolve(
+            "LAN_ACCESS=yes\n", env_value="127.0.0.1")[0])
 
     def test_reads_the_config_file(self):
         self.assertEqual("127.0.0.1", self._resolve(
             "ADDRESS_PREFIX=op2\nONIONPRESS_BIND_HOST=127.0.0.1\n")[0])
 
     def test_commented_template_line_is_not_a_setting(self):
-        self.assertEqual("0.0.0.0", self._resolve("#ONIONPRESS_BIND_HOST=127.0.0.1\n")[0])
+        self.assertEqual("127.0.0.1", self._resolve("#ONIONPRESS_BIND_HOST=0.0.0.0\n")[0])
 
     def test_tolerates_quotes_and_whitespace(self):
         self.assertEqual("127.0.0.1", self._resolve('ONIONPRESS_BIND_HOST="127.0.0.1" \n')[0])
@@ -311,14 +336,52 @@ class TestPrintedWordPressUrls(unittest.TestCase):
 
 class TestDocumentedSetting(unittest.TestCase):
 
-    def test_linux_config_templates_document_it_without_pinning_it(self):
-        """Commented out, so the launcher's default still decides for anyone
-        who never touches it."""
+    def test_linux_config_templates_start_with_lan_access_off(self):
+        """A new install's config says LAN_ACCESS=no and how to turn it on;
+        no template opens the port or pins a bind host."""
         for rel in LINUX_CONFIG_TEMPLATES:
             text = _read(rel)
             with self.subTest(file=rel):
-                self.assertIn("#ONIONPRESS_BIND_HOST=127.0.0.1\n", text)
-                self.assertIsNone(re.search(r"^ONIONPRESS_BIND_HOST=", text, re.M))
+                self.assertIn("# from a phone or laptop): onionpress config set LAN_ACCESS yes\n"
+                              "# and then: onionpress restart\n", text)
+                self.assertEqual(re.findall(r"^LAN_ACCESS=.*$", text, re.M), ["LAN_ACCESS=no"])
+                self.assertIsNone(re.search(r"^#?ONIONPRESS_BIND_HOST=", text, re.M))
+
+    def test_lan_access_is_the_owners_setting_at_the_host(self):
+        """`config set` takes it (yes or no, a restart applies it, off
+        without a line); the Settings page never does: code in WordPress
+        must not widen who reaches WordPress. A restored backup keeps this
+        install's choice."""
+        src = os.path.join(PROJECT_ROOT, "src")
+        if src not in sys.path:
+            sys.path.insert(0, src)
+        from onionpress import backup, config
+        self.assertEqual("", config.check_config_value("LAN_ACCESS", "yes"))
+        self.assertEqual("", config.check_config_value("LAN_ACCESS", "no"))
+        for bad in ("", "YES", "0.0.0.0", "true"):
+            self.assertTrue(config.check_config_value("LAN_ACCESS", bad), bad)
+        self.assertEqual("no", config.default_value("LAN_ACCESS"))
+        self.assertIn("LAN_ACCESS", config.NEEDS_RESTART)
+        self.assertNotIn("LAN_ACCESS", config.SETTINGS_PAGE_KEYS)
+        with tempfile.TemporaryDirectory() as tmp:
+            staging = os.path.join(tmp, "staging")
+            os.makedirs(staging)
+            with open(os.path.join(staging, "config"), "w") as f:
+                f.write("LAN_ACCESS=yes\n")
+            mine = os.path.join(tmp, "config")
+            with open(mine, "w") as f:
+                f.write("LAN_ACCESS=no\n")
+            applied = backup.restore_backup_config(staging, mine, lambda m: None, "")
+            self.assertNotIn("LAN_ACCESS", applied)
+            self.assertEqual("no", config.read_config(mine)["LAN_ACCESS"])
+
+    def test_the_closed_port_says_how_to_open_it(self):
+        launcher = _read(LINUX_LAUNCHER)
+        self.assertIn('case "$ONIONPRESS_BIND_HOST" in 127.*)\n'
+                      '                echo "  These open on this machine only. For other '
+                      'devices on your network:" >&2\n'
+                      '                echo "    onionpress config set LAN_ACCESS yes && '
+                      'onionpress restart" >&2 ;;', launcher)
 
     def test_mac_never_sets_it(self):
         """Mac relies on the compose file's 127.0.0.1 default for WordPress."""

@@ -1061,6 +1061,13 @@
   `ONIONPRESS_BIND_HOST` (test-held), so the per-command override reaches
   nothing else. `tests/test_linux_wordpress_port_until_installed.py` (the
   functions under bash against stub docker).
+- **LAN access is off unless the owner turns it on**: Linux's WordPress
+  port stays on 127.0.0.1 unless the config says `LAN_ACCESS=yes`
+  (`onionpress config set LAN_ACCESS yes`, a restart; only `yes` opens it)
+  or a hand-edited `ONIONPRESS_BIND_HOST` names an address, which wins.
+  Never a Settings page key, never taken from a backup; a Mac's port stays
+  on the Mac. `TestBindHostResolution`, `TestDocumentedSetting` in
+  `tests/test_linux_bind_scope.py`.
 - **Nothing registers the address with the hub before WordPress is
   installed: the daemon's own gate** (#407; until then a runtime mask of
   the heartbeat unit, held by the launcher, #464/#506). On Linux

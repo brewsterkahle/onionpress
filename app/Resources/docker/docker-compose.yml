@@ -225,9 +225,9 @@ services:
     # naming the site, from the publisher's network.
     dns:
       - 127.0.0.1
-    # macOS never sets ONIONPRESS_BIND_HOST. The Linux launcher does: 0.0.0.0
-    # by default so a headless Pi can be set up from another device on the
-    # LAN, or 127.0.0.1 when ~/.onionpress/config says so.
+    # macOS never sets ONIONPRESS_BIND_HOST. The Linux launcher does:
+    # 127.0.0.1 by default, 0.0.0.0 when ~/.onionpress/config says
+    # LAN_ACCESS=yes (a headless Pi managed from another device on the LAN).
     #
     # No container comes in this way. Docker skips its DNAT for anything
     # from one of its bridges, and docker-proxy would hand a container's

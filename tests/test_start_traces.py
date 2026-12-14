@@ -94,7 +94,7 @@ SCENARIOS = [
          "stdout": f"sha256:{'1' * 64} <none>\nsha256:{'2' * 64} <none>\nsha256:{'3' * 64} dev\n"},
         {"match": rf"^image rm sha256:{'2' * 64}$", "rc": 1}]}),
     Scenario("port-moves-after-setup", docker={"wp_port_host": "127.0.0.1"},
-             files={".wordpress-installed": ""}, config="ONIONPRESS_BIND_HOST=0.0.0.0\n",
+             files={".wordpress-installed": ""}, config="LAN_ACCESS=yes\n",
              platforms=("linux",)),
     Scenario("port-held-before-setup", docker={"wp_installed": False, "plugins": {},
                                                "wp_port_host": "0.0.0.0"},

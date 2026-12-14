@@ -196,7 +196,8 @@ class TestFunctionsUnderBash(unittest.TestCase):
                     config = f.read()
                 self.assertIn("ADDRESS_PREFIX=op2\n", config)
                 self.assertIn("REGISTER_WITH_ONIONHEAVEN=yes\n", config)
-                self.assertIn("#ONIONPRESS_BIND_HOST=127.0.0.1\n", config)
+                self.assertIn("LAN_ACCESS=no\n", config)
+                self.assertNotIn("ONIONPRESS_BIND_HOST", config)
 
     def test_existing_files_are_kept_and_a_loose_dir_tightened(self):
         for where, data in self._each():

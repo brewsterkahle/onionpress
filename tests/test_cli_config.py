@@ -59,6 +59,7 @@ VALUES = {
     "INSTALL_CACHE_ENABLER": ("no", "n"),
     "REPUBLISH_ON_UNREACHABLE": ("no", "off"),
     "QUIT_KEEPS_SITE_RUNNING": ("yes", "maybe"),
+    "LAN_ACCESS": ("yes", "0.0.0.0"),
     "REGISTER_WITH_ONIONHEAVEN": ("no", "later"),
     "ONIONHEAVEN_ADDRESS": (ONION, "evil.example/" + "a" * 43 + ".onion"),
     "ONIONHEAVEN_MAX_SERVICES": ("20", "501"),
@@ -217,7 +218,8 @@ class TestConfigSet(_CliCase):
                          sorted({"ADDRESS_PREFIX", "VM_MEMORY", "VM_CPU",
                                  "CLOUDFLARE_TUNNEL_TOKEN", "ONIONHEAVEN_ADDRESS",
                                  "INSTALL_IA_PLUGIN", "INSTALL_CACHE_ENABLER",
-                                 "ONIONHEAVEN_MAX_SERVICES", "ONIONHEAVEN_PROPAGATION_DELAY"}))
+                                 "ONIONHEAVEN_MAX_SERVICES", "ONIONHEAVEN_PROPAGATION_DELAY",
+                                 "LAN_ACCESS"}))
 
     def test_side_effects_run_for_the_changed_key(self):
         self.run_cli("config", "set", "LAUNCH_ON_LOGIN", "no")

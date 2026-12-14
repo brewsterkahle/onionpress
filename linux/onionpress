@@ -195,20 +195,26 @@ launcher_environment() {
 }
 
 # Bind host for WordPress's published port. Only WordPress: Tor's SOCKS
-# port is fixed to 127.0.0.1 in the compose file. Linux is typically
-# headless (a Pi set up from a phone or laptop on the LAN), so WordPress
-# listens on all interfaces by default. ONIONPRESS_BIND_HOST=127.0.0.1 in
-# ~/.onionpress/config keeps it on this machine; the environment wins over
-# the config. Mac (Colima) doesn't run this launcher and gets 127.0.0.1
-# from the compose file. Anything but an IPv4 address would fail `docker
-# compose up` and take the site down, so it falls back to 127.0.0.1, the
-# narrower choice, with a warning.
+# port is fixed to 127.0.0.1 in the compose file. LAN access is off unless
+# the owner asks for it: WordPress listens on this machine only, and
+# LAN_ACCESS=yes in ~/.onionpress/config (`onionpress config set
+# LAN_ACCESS yes`, for a headless machine managed from a phone or laptop)
+# puts it on every interface. Only "yes" opens it; anything else is off.
+# ONIONPRESS_BIND_HOST (hand-edit only: one address to listen on) wins
+# over LAN_ACCESS, and the environment over the config. Mac (Colima)
+# doesn't run this launcher and gets 127.0.0.1 from the compose file.
+# Anything but an IPv4 address would fail `docker compose up` and take the
+# site down, so it falls back to 127.0.0.1, the narrower choice, with a
+# warning.
 if [ -z "${ONIONPRESS_BIND_HOST:-}" ] && [ -f "$DATA_DIR/config" ]; then
     ONIONPRESS_BIND_HOST=$(config_value ONIONPRESS_BIND_HOST | tr -d "[:space:]\"'")
+    if [ -z "$ONIONPRESS_BIND_HOST" ] \
+        && [ "$(config_value LAN_ACCESS | tr -d "[:space:]\"'")" = yes ]; then
+        ONIONPRESS_BIND_HOST=0.0.0.0
+    fi
 fi
 case "${ONIONPRESS_BIND_HOST:-}" in
-    "") ONIONPRESS_BIND_HOST=0.0.0.0 ;;
-    localhost) ONIONPRESS_BIND_HOST=127.0.0.1 ;;
+    ""|localhost) ONIONPRESS_BIND_HOST=127.0.0.1 ;;
 esac
 if ! [[ "$ONIONPRESS_BIND_HOST" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] WARNING: ONIONPRESS_BIND_HOST=$ONIONPRESS_BIND_HOST is not an IPv4 address; using 127.0.0.1" \
@@ -276,11 +282,12 @@ START_ON_BOOT=yes
 # Turn off with: onionpress onionheaven disable
 REGISTER_WITH_ONIONHEAVEN=yes
 ONIONHEAVEN_ADDRESS=oheavenfhbohpdjijmxo3xgvvuo6eleyhhorbompoycle6x5eajlp7qd.onion
-# WordPress's local web port (normally 8080) is open to other devices on
-# your network, so a headless machine can be set up from a phone or laptop.
-# Uncomment to keep it on this machine only. Tor's SOCKS port is always
-# this machine only.
-#ONIONPRESS_BIND_HOST=127.0.0.1
+# WordPress's local web port (normally 8080) answers on this machine only.
+# To open it to other devices on your network (a headless machine managed
+# from a phone or laptop): onionpress config set LAN_ACCESS yes
+# and then: onionpress restart
+# Tor's SOCKS port is always this machine only.
+LAN_ACCESS=no
 EOF
     chmod 600 "$DATA_DIR/config"
 fi
@@ -655,13 +662,13 @@ wait_for_docker() {
 # this machine and other devices on the LAN alike, reaches WordPress from
 # its network's gateway (measured on Docker 27.4 / RootlessKit 2.3: a LAN
 # client and 127.0.0.1 both arrived as the gateway). Auto-login's "local"
-# scope admits that address, so with WordPress on every interface (the
-# default here, for a headless setup) a LAN device passes the scope check;
+# scope admits that address, so with WordPress on every interface
+# (LAN_ACCESS=yes, for a headless setup) a LAN device passes the scope check;
 # it still needs a fresh single-use token, which only this machine's
 # browser is handed. slirp4netns and pasta's drivers carry the address;
 # RootlessKit 3's builtin can, only with Docker's userland proxy off. Said
-# once per start, so whoever reads the log knows; ONIONPRESS_BIND_HOST=
-# 127.0.0.1 is the way out.
+# once per start, so whoever reads the log knows; LAN_ACCESS=no is the way
+# out.
 note_if_lan_looks_local() {
     local pid driver
     case "$ONIONPRESS_BIND_HOST" in 127.*) return 0 ;; esac
@@ -670,7 +677,7 @@ note_if_lan_looks_local() {
     case "$driver" in
         slirp4netns|implicit|pesto) return 0 ;;
     esac
-    log "NOTE: rootless Docker's ${driver:-builtin} port driver hands every visitor of port $ONIONPRESS_WP_PORT to WordPress from one address, so other devices on your network pass auto-login's this-machine check (a fresh one-time token is still needed). ONIONPRESS_BIND_HOST=127.0.0.1 in $DATA_DIR/config keeps the port on this machine."
+    log "NOTE: rootless Docker's ${driver:-builtin} port driver hands every visitor of port $ONIONPRESS_WP_PORT to WordPress from one address, so other devices on your network pass auto-login's this-machine check (a fresh one-time token is still needed). To keep the port on this machine: onionpress config set LAN_ACCESS no (or ONIONPRESS_BIND_HOST=127.0.0.1 in $DATA_DIR/config, where that line is set), then onionpress restart."
     return 0
 }
 
@@ -1234,6 +1241,10 @@ main() {
             echo "  Setup complete! Your site is now running." >&2
             echo "  Admin panel: http://$(wp_access_host):${ONIONPRESS_WP_PORT}/wp-admin" >&2
             echo "  Status page: http://$(wp_access_host):${ONIONPRESS_WP_PORT}/onionpress-status" >&2
+            case "$ONIONPRESS_BIND_HOST" in 127.*)
+                echo "  These open on this machine only. For other devices on your network:" >&2
+                echo "    onionpress config set LAN_ACCESS yes && onionpress restart" >&2 ;;
+            esac
             ;;
 
         provision)
