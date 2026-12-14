@@ -88,6 +88,38 @@ class TestLocalSuggestion(unittest.TestCase):
 # onionnames_registrar — behavior with injected runner + keys
 # ---------------------------------------------------------------------------
 
+class TestWordlistsAreReadNotRun(unittest.TestCase):
+    """A wordlist file is data: its lists are literals, never evaluated."""
+
+    def test_a_literal_list_is_read(self):
+        source = 'ADJECTIVES = [\n    "calm", \'bold\',\n]\nNOUNS = ["fox"]\n'
+        self.assertEqual(
+            onionnames_client._read_python_list(source, "ADJECTIVES"),
+            ["calm", "bold"])
+        self.assertEqual(
+            onionnames_client._read_python_list(source, "NOUNS"), ["fox"])
+
+    def test_an_expression_is_not_evaluated(self):
+        # Each of these ran under eval() with empty builtins.
+        for body in ('[x for x in "ab"]',
+                     '["a" * 3]',
+                     '[().__class__.__base__.__subclasses__()]',
+                     '[(lambda: "a")()]'):
+            with self.subTest(body=body):
+                self.assertEqual(
+                    onionnames_client._read_python_list(
+                        f"NOUNS = {body}\n", "NOUNS"), [])
+
+    def test_the_module_has_no_eval(self):
+        import ast
+        with open(onionnames_client.__file__, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        calls = [n.func.id for n in ast.walk(tree)
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+        self.assertNotIn("eval", calls)
+        self.assertNotIn("exec", calls)
+
+
 class _FakeRunner:
     """Records curl invocations; returns scripted responses.
 

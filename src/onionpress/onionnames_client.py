@@ -10,6 +10,7 @@ before we even attempt registration.
 Kept intentionally stdlib-only so it works inside the py2app bundle.
 """
 
+import ast
 import os
 import random
 import re
@@ -123,7 +124,8 @@ _WORDLIST_CACHE = {}
 def _read_python_list(source, name):
     """Return the string literal list assigned to `name` in the given source.
 
-    Looks for `NAME = [...]` and evaluates with a stripped-down namespace.
+    Looks for `NAME = [...]` and reads it with `ast.literal_eval`: literals
+    only, so nothing in a wordlist file is ever run.
     Accepts both triple-single and triple-double quoted lists.
     """
     match = re.search(rf"^\s*{re.escape(name)}\s*=\s*(\[.*?\])",
@@ -131,7 +133,7 @@ def _read_python_list(source, name):
     if not match:
         return []
     try:
-        return list(eval(match.group(1), {"__builtins__": {}}, {}))
+        return list(ast.literal_eval(match.group(1)))
     except Exception:
         return []
 
