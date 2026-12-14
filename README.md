@@ -75,12 +75,13 @@ matches the sha256 the release publishes in `SHA256SUMS` (`onionpress update --c
 only says whether there is one).
 To check that a site is reachable over Tor: `onionpress get http://<address>.onion/` (fetches through the tor container and prints the page).
 
-On Linux, WordPress (`http://<this machine>:8080`) is open to other devices on
-your local network, so a headless machine such as a Raspberry Pi can be set up
-from a phone or laptop. To keep it on this machine only, add
-`ONIONPRESS_BIND_HOST=127.0.0.1` to `~/.onionpress/config` and run
-`systemctl --user restart onionpress`. Tor's SOCKS port is only ever reachable
-from the machine itself. On a Mac, both stay on the Mac.
+On Linux, WordPress (`http://localhost:8080`) answers on the machine itself
+only. To manage a headless machine such as a Raspberry Pi from a phone or
+laptop on your local network, turn LAN access on:
+`onionpress config set LAN_ACCESS yes`, then `onionpress restart`
+(`http://<this machine>:8080`; `onionpress config set LAN_ACCESS no` closes it
+again). Tor's SOCKS port is only ever reachable from the machine itself. On a
+Mac, both stay on the Mac.
 
 ### macOS Security Warning
 

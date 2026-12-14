@@ -388,9 +388,10 @@ fi
 $SUDO rm -f /usr/lib/systemd/system-sleep/onionpress
 
 # LAN bind: the compose file publishes WordPress on
-# ${ONIONPRESS_BIND_HOST:-127.0.0.1}, and the Linux launcher exports 0.0.0.0
-# unless ~/.onionpress/config sets ONIONPRESS_BIND_HOST, so a headless Pi
-# can be reached from another device on the LAN. Tor's SOCKS port is fixed
+# ${ONIONPRESS_BIND_HOST:-127.0.0.1}, and the Linux launcher exports
+# 127.0.0.1 unless ~/.onionpress/config says LAN_ACCESS=yes (`onionpress
+# config set LAN_ACCESS yes`: a headless Pi reached from another device on
+# the LAN) or names an address in ONIONPRESS_BIND_HOST. Tor's SOCKS port is fixed
 # to 127.0.0.1. No sed rewrite of the compose file, here or anywhere.
 
 VERSION=$(cat "$INSTALL_DIR/VERSION")
@@ -470,11 +471,12 @@ START_ON_BOOT=yes
 # Turn off with: onionpress onionheaven disable
 REGISTER_WITH_ONIONHEAVEN=yes
 ONIONHEAVEN_ADDRESS=oheavenfhbohpdjijmxo3xgvvuo6eleyhhorbompoycle6x5eajlp7qd.onion
-# WordPress's local web port (normally 8080) is open to other devices on
-# your network, so a headless machine can be set up from a phone or laptop.
-# Uncomment to keep it on this machine only. Tor's SOCKS port is always
-# this machine only.
-#ONIONPRESS_BIND_HOST=127.0.0.1
+# WordPress's local web port (normally 8080) answers on this machine only.
+# To open it to other devices on your network (a headless machine managed
+# from a phone or laptop): onionpress config set LAN_ACCESS yes
+# and then: onionpress restart
+# Tor's SOCKS port is always this machine only.
+LAN_ACCESS=no
 EOF
         # Already 0600 from the umask; said again where the file is made.
         chmod 600 "$DATA_DIR/config"

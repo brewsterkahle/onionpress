@@ -543,6 +543,11 @@ CLI_CONFIG_KEYS = {
     "INSTALL_IA_PLUGIN": _one_of("yes", "no"),
     "INSTALL_CACHE_ENABLER": _one_of("yes", "no"),
     "REPUBLISH_ON_UNREACHABLE": _one_of("yes", "no"),
+    # Linux: WordPress's published port on every interface instead of this
+    # machine only (linux/onionpress's bind-host block; only "yes" opens
+    # it). The owner's at the host: never a Settings page key, since code
+    # in WordPress must not be able to widen who reaches WordPress.
+    "LAN_ACCESS": _one_of("yes", "no"),
     # macOS: Quit in the menu closes only the menu (the daemon keeps the
     # site, heartbeat and probe running) instead of taking the site down.
     "QUIT_KEEPS_SITE_RUNNING": _one_of("yes", "no"),
@@ -562,6 +567,7 @@ CODE_DEFAULTS = {
     "INSTALL_CACHE_ENABLER": "yes",              # plugin_wanted in the launchers
     "REPUBLISH_ON_UNREACHABLE": "yes",           # daemon.py, reachability.py
     "QUIT_KEEPS_SITE_RUNNING": "no",             # menubar.py quit_app
+    "LAN_ACCESS": "no",                          # linux/onionpress's bind-host block
     "ONIONHEAVEN_ADDRESS":                       # onionheaven.DEFAULT_ONIONHEAVEN_ADDRESS
         "oheavenfhbohpdjijmxo3xgvvuo6eleyhhorbompoycle6x5eajlp7qd.onion",
     "ONIONHEAVEN_PROPAGATION_DELAY": "180",      # onionheaven_common.PROPAGATION_DELAY
@@ -591,6 +597,8 @@ NEEDS_RESTART = frozenset({
     "ONIONHEAVEN_ADDRESS",
     # The plugins are installed and activated by the start sequence.
     "INSTALL_IA_PLUGIN", "INSTALL_CACHE_ENABLER",
+    # The start publishes WordPress's port (the Linux launcher).
+    "LAN_ACCESS",
     # Handed to the tor and onionheaven containers' environment by compose.
     "ONIONHEAVEN_MAX_SERVICES", "ONIONHEAVEN_PROPAGATION_DELAY",
 })
@@ -611,6 +619,7 @@ CONFIG_KEY_HELP = {
     "INSTALL_CACHE_ENABLER": "install the Cache Enabler plugin (restart)",
     "REPUBLISH_ON_UNREACHABLE": "ask Tor for fresh introduction points when the site is unreachable",
     "QUIT_KEEPS_SITE_RUNNING": "macOS: Quit closes only the menu bar app; the site keeps running (default no: Quit takes the site down)",
+    "LAN_ACCESS": "Linux: let other devices on your network open WordPress's local web port (restart; default no: this machine only)",
     "REGISTER_WITH_ONIONHEAVEN": "keep the site reachable through OnionHeaven (see: onionpress onionheaven); off also registers no onionname",
     "ONIONHEAVEN_ADDRESS": "the OnionHeaven hub's .onion address (restart)",
     "ONIONHEAVEN_MAX_SERVICES": "hub: addresses one takeover worker serves (restart)",

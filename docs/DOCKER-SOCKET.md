@@ -509,7 +509,8 @@ while a takeover worker, which is no compose service, is attached, and
 the whole `compose up` with it (measured).
 
 **The published port.** On Linux WordPress's port is published on
-`0.0.0.0`. Docker skips its DNAT for anything that comes in from one of its
+`127.0.0.1`, or on `0.0.0.0` once the owner turns LAN access on
+(`LAN_ACCESS=yes`). Docker skips its DNAT for anything that comes in from one of its
 bridges (`-A DOCKER -i <bridge> -j RETURN` for each), so a container on
 any bridge, OnionPress's or another project's, that connects to any host
 address on that port reaches `docker-proxy` on `INPUT`, which hands the
@@ -537,13 +538,14 @@ measured, and a Docker that forwards it would show the gateway again
 namespace without its address, and docker-proxy then connects to WordPress
 from the gateway: the publisher's browser and a LAN device look the same
 (measured on Docker 27.4 / RootlessKit 2.3.1: `127.0.0.1` and a client in
-another network namespace both arrived as the gateway). So with the Linux
-default bind (`0.0.0.0`, for a headless setup from another device),
+another network namespace both arrived as the gateway). So with LAN access
+on (`LAN_ACCESS=yes`: `0.0.0.0`, for a headless machine managed from another
+device; off by default),
 auto-login's "local" scope admits LAN devices; what remains is the token
 (single use, 2 minutes, handed only to this machine's browser).
 `/__op_proxy.php` is not installed on Linux. The ways out are not
-OnionPress's alone to take: `ONIONPRESS_BIND_HOST=127.0.0.1` (no LAN
-setup), the `slirp4netns` port driver (`DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER`
+OnionPress's alone to take: `LAN_ACCESS=no`, the default (no LAN
+access), the `slirp4netns` port driver (`DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER`
 in the user's docker.service: LAN clients keep their address, the
 publisher's browser arrives as `10.0.2.2`, which auto-login would then have
 to admit; measured), or RootlessKit 3's builtin driver with Docker's
