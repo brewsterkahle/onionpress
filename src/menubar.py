@@ -382,7 +382,7 @@ class OnionPressApp(PortAttributes, rumps.App):
         self.icon = self.icon_stopped
 
         # Set version to placeholder (will be updated in background)
-        self.version = "2.8.1"
+        self.version = "2.8.2"
 
         # The environment of this process's children: the launcher (which
         # sets its own) runs the bundled docker against this install's VM.

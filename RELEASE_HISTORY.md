@@ -9,6 +9,52 @@ has none.
 Each section's heading is `## X.Y.Z — YYYY-MM-DD`. Full lists of changes are
 on each [GitHub release](https://github.com/brewsterkahle/onionpress/releases).
 
+## 2.8.2 — 2026-12-17
+
+A new WordPress image on PHP 8.3.38, the security release PHP published
+on 17 December 2026. On Linux, WordPress's port is no longer open to the
+local network unless you turn that on. The tor image is 2.8.0's.
+
+### What to do
+- **Update** (`onionpress update`, or Check for Updates in the menu). The
+  new WordPress image is pulled at the next start. Your site, its address
+  and its WordPress (7.1) are untouched.
+- **Linux, if you reach the site's `http://<machine>:8080` from another
+  device on your network: turn LAN access back on after updating.** It is
+  off after this update (#603):
+  `onionpress config set LAN_ACCESS yes && onionpress restart`.
+  The onion address and everything on the machine itself work as before.
+  A Mac is unchanged.
+
+### Highlights
+- **PHP 8.3.38.** PHP's release of 17 December fixes 15 vulnerabilities,
+  five of them rated critical, two in the Apache module OnionPress uses
+  (CVE-2026-151113, CVE-2026-150630). 2.8.0 and 2.8.1 ran PHP 8.3.37.
+  - As OnionPress ships it, none of the five critical ones can be
+    reached: each needs something the image does not have (a GB18030
+    database connection, a Chinese or Japanese legacy locale, Server Side
+    Includes or `virtual()`, an error page handled by PHP, or the OPcache
+    JIT).
+  - A plugin you installed yourself, or an `ErrorDocument` line added to
+    `.htaccess`, could supply one of those. Updating closes them whatever
+    is installed.
+  - Two of the others can make a site unavailable as shipped: temporary
+    files left behind by aborted uploads (CVE-2024-8928) and a crash in
+    OPcache (CVE-2026-150690).
+- **WordPress stays on 7.1.** Docker Hub now builds its WordPress image
+  only for 7.2, so the image takes PHP and Apache (2.4.72) from the
+  current official image and WordPress 7.1.5 from the last 7.1 one. A
+  site keeps getting 7.1's security releases at each start, as before.
+- **Linux: LAN access is off unless you turn it on** (#603). WordPress's
+  port used to open on every network interface once the site was set up.
+  It now stays on the machine itself (127.0.0.1) unless
+  `~/.onionpress/config` says `LAN_ACCESS=yes`. `onionpress setup` ends
+  by saying how to open it.
+
+### Also in this release
+- The bundled wordlists that suggest onionnames are parsed as data, never
+  evaluated as Python.
+
 ## 2.8.1 — 2026-12-12
 
 Two fixes: a Mac whose VM was made with a 100 GB disk starts again, and
