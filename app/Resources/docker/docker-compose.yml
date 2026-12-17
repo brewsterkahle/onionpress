@@ -126,7 +126,7 @@ services:
         protocol: tcp
 
   wordpress:
-    image: ${ONIONPRESS_WORDPRESS_IMAGE:-ghcr.io/brewsterkahle/onionpress-wordpress:latest@sha256:31b9f5b1e8fbc7108ab104e5a83ef913c97be56b409c4330616acd3449c53b57}
+    image: ${ONIONPRESS_WORDPRESS_IMAGE:-ghcr.io/brewsterkahle/onionpress-wordpress:latest@sha256:47b290bedb57ee0f53196eb2bbb59d5457b0208cf65ea6a4b468169180011d0a}
     container_name: onionpress-wordpress
     logging:
       driver: json-file
