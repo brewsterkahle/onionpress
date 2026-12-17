@@ -352,6 +352,13 @@
   moves sites up to; never past it, never down. Raise it only after testing
   mu-plugins and pinned plugins on it (docs/BUILDING.md).
   `tests/test_wordpress_branch_upgrade.py`.
+- **The image's PHP is never behind its branch's security release**: PHP
+  and Apache come from `WORDPRESS_IMAGE` (the current
+  `wordpress:php8.3-apache`), the WordPress tree from `WORDPRESS_CORE_IMAGE`
+  (the newest image of `WORDPRESS_BRANCH`; Docker Hub stops rebuilding a
+  branch once the next ships). A PHP security release raises the
+  Dockerfile's `$floor` and the test's `FLOORS`, then the pin.
+  `TestPhpHasItsSecurityReleases` in `tests/test_dockerfile_pins.py`.
 
 ## A Core Package Is Checked Before It Is Installed (issue #395)
 - Core packages come only from `https://downloads.wordpress.org` and every

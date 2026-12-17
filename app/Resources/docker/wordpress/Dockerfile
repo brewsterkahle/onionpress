@@ -14,22 +14,46 @@
 # site to a new branch. WORDPRESS_BRANCH below does: the audit takes a site
 # on an older branch up to it, over Tor, and never past it.
 #
-# The digest must be the multi-arch INDEX digest — a per-platform manifest
+# PHP and Apache come from one image, the WordPress tree from another.
+# Docker Hub rebuilds only the newest WordPress branch's images: the 7.1
+# tags stopped at PHP 8.3.37 (2026-11-24) once 7.2 shipped, so a PHP
+# security release (8.3.38, 2026-12-17) reaches a 7.1 image only this way.
+#   WORDPRESS_IMAGE       the runtime: PHP, its extensions and ini files,
+#                         Apache, the entrypoint. Re-pin it to the current
+#                         wordpress:php8.3-apache for every image publish;
+#                         the WordPress it carries is thrown away.
+#   WORDPRESS_CORE_IMAGE  /usr/src/wordpress, what a first start copies
+#                         into the site's volume: the newest image of
+#                         WORDPRESS_BRANCH. The same image as the runtime
+#                         while Docker Hub's current branch is ours.
+# Both are Docker Hub's official wordpress image, built from one template
+# (docker-library/wordpress), so the entrypoint and wp-config-docker.php
+# of one fit the other.
+#
+# The digests must be multi-arch INDEX digests: a per-platform manifest
 # digest resolves on amd64 and 404s on the arm64 builder.
-ARG WORDPRESS_IMAGE=wordpress:7.1@sha256:5514072bf6fadd563e98959724880fbc0afb99455a8644e878d373aabf7706d5
+ARG WORDPRESS_IMAGE=wordpress:php8.3-apache@sha256:d04d53f6375c64973f5f1980f7700c466cc469818f52363dafd90671b6906ad6
+ARG WORDPRESS_CORE_IMAGE=wordpress:7.1@sha256:5514072bf6fadd563e98959724880fbc0afb99455a8644e878d373aabf7706d5
+FROM ${WORDPRESS_CORE_IMAGE} AS wordpress-core
 FROM ${WORDPRESS_IMAGE}
 
+# The runtime's own WordPress goes, whole (a COPY alone would leave the
+# files only the newer branch has), and the tree of WORDPRESS_BRANCH comes
+# in owned as the official image leaves it (chown -R www-data:www-data).
+RUN rm -rf /usr/src/wordpress
+COPY --from=wordpress-core --chown=www-data:www-data /usr/src/wordpress /usr/src/wordpress
+
 # The WordPress branch this image is built and tested on. The build fails
-# when the base carries another branch, so re-pinning WORDPRESS_IMAGE to a
+# when WORDPRESS_CORE_IMAGE carries another branch, so re-pinning it to a
 # new major (7.2) means raising this too, after checking the multisite setup,
 # the bundled mu-plugins and the pinned plugins on it (docs/BUILDING.md,
 # "Moving to a new WordPress branch"): every existing site follows it at its
 # next start.
 ARG WORDPRESS_BRANCH=7.1
 RUN branch=$(php -r 'include "/usr/src/wordpress/wp-includes/version.php"; echo implode(".", array_slice(explode(".", $wp_version), 0, 2));') \
-    && echo "WordPress $branch (base image)" \
+    && echo "WordPress $branch (WORDPRESS_CORE_IMAGE)" \
     && if [ "$branch" != "$WORDPRESS_BRANCH" ]; then \
-         echo "The base image carries WordPress $branch, not WORDPRESS_BRANCH=$WORDPRESS_BRANCH" >&2; exit 1; \
+         echo "WORDPRESS_CORE_IMAGE carries WordPress $branch, not WORDPRESS_BRANCH=$WORDPRESS_BRANCH" >&2; exit 1; \
        fi \
     && mkdir -p /usr/local/share/onionpress \
     && printf '%s\n' "$WORDPRESS_BRANCH" > /usr/local/share/onionpress/wordpress-branch
@@ -51,15 +75,21 @@ RUN curl -fsSL -o /usr/local/bin/wp \
     && echo "${WP_CLI_SHA256}  /usr/local/bin/wp" | sha256sum -c - \
     && chmod +x /usr/local/bin/wp
 
-# PHP2Shell (CVE-2026-109618, CVE-2026-109619, 2026-10-21): unauthenticated
-# RCE in PHP itself, mod_php the most exposed SAPI. Fixed in 8.2.35, 8.3.36,
-# 8.4.27 and 8.5.12; a base image with an older PHP of its branch fails the
-# build, so a stale WORDPRESS_IMAGE pin cannot ship it again (2.5.4 shipped
-# 8.3.33). Raise these floors with the next PHP security release.
-RUN php -r '$floor = ["8.2" => "8.2.35", "8.3" => "8.3.36", "8.4" => "8.4.27", "8.5" => "8.5.12"]; \
+# The PHP floor: the newest security release of each branch. A runtime
+# image with an older PHP of its branch fails the build, so a stale
+# WORDPRESS_IMAGE pin cannot ship one again (2.5.4 shipped 8.3.33). Raise
+# the floors with every PHP security release.
+#   2026-10-21  8.2.35 8.3.36 8.4.27 8.5.12  PHP2Shell (CVE-2026-109618,
+#               CVE-2026-109619): unauthenticated RCE, mod_php the most
+#               exposed SAPI
+#   2026-11-19  8.2.36 8.3.37 8.4.28 8.5.13  session and timezone-cache
+#               memory corruption (CVE-2026-129496 and others)
+#   2026-12-17  8.2.37 8.3.38 8.4.29 8.5.14 8.6.1  15 CVEs, two in mod_php
+#               itself (CVE-2026-151113, CVE-2026-150630)
+RUN php -r '$floor = ["8.2" => "8.2.37", "8.3" => "8.3.38", "8.4" => "8.4.29", "8.5" => "8.5.14", "8.6" => "8.6.1"]; \
       $branch = PHP_MAJOR_VERSION . "." . PHP_MINOR_VERSION; \
-      if (!isset($floor[$branch]) && version_compare(PHP_VERSION, "8.6", "<")) { fwrite(STDERR, "PHP " . PHP_VERSION . " is not a supported branch\n"); exit(1); } \
-      if (isset($floor[$branch]) && version_compare(PHP_VERSION, $floor[$branch], "<")) { fwrite(STDERR, "PHP " . PHP_VERSION . " lacks the PHP2Shell fix (" . $floor[$branch] . ")\n"); exit(1); } \
+      if (!isset($floor[$branch]) && version_compare(PHP_VERSION, "8.7", "<")) { fwrite(STDERR, "PHP " . PHP_VERSION . " is not a supported branch\n"); exit(1); } \
+      if (isset($floor[$branch]) && version_compare(PHP_VERSION, $floor[$branch], "<")) { fwrite(STDERR, "PHP " . PHP_VERSION . " is older than the security release " . $floor[$branch] . "\n"); exit(1); } \
       echo "PHP ", PHP_VERSION, "\n";'
 
 # Raise PHP upload limits for large Creations files (videos, HEIC, etc.)

@@ -490,16 +490,22 @@ class TestWpCliIsVerified(unittest.TestCase):
         )
 
 
-class TestPhpHasThePhp2ShellFix(unittest.TestCase):
-    """PHP2Shell (CVE-2026-109618, CVE-2026-109619, 2026-10-21): RCE in PHP
-    itself for any unauthenticated request, mod_php the most exposed. 2.5.4
-    shipped PHP 8.3.33 because WORDPRESS_IMAGE was last re-pinned a month
-    before its image publish. The build now refuses a base whose PHP lacks
-    the fix, and turns off session upload progress, the confirmed path of
-    the second CVE, which WordPress never uses.
+class TestPhpHasItsSecurityReleases(unittest.TestCase):
+    """The image's PHP is never older than its branch's newest security
+    release. PHP2Shell (CVE-2026-109618, CVE-2026-109619, 2026-10-21) was RCE
+    in PHP itself for any unauthenticated request, mod_php the most exposed,
+    and 2.5.4 shipped PHP 8.3.33 because WORDPRESS_IMAGE was last re-pinned a
+    month before its image publish. The build refuses a runtime image whose
+    PHP is below the floor, and turns off session upload progress, the
+    confirmed path of the second CVE, which WordPress never uses.
+
+    FLOORS is the 2026-12-17 release (15 CVEs, CVE-2026-151113 and
+    CVE-2026-150630 in mod_php itself). Raise it, and the Dockerfile's, with
+    every PHP security release.
     """
 
-    FLOORS = {"8.2": "8.2.35", "8.3": "8.3.36", "8.4": "8.4.27", "8.5": "8.5.12"}
+    FLOORS = {"8.2": "8.2.37", "8.3": "8.3.38", "8.4": "8.4.29",
+              "8.5": "8.5.14", "8.6": "8.6.1"}
 
     @staticmethod
     def _version(v):
@@ -514,9 +520,42 @@ class TestPhpHasThePhp2ShellFix(unittest.TestCase):
             self.assertIn(branch, floors)
             self.assertGreaterEqual(
                 self._version(floors[branch]), self._version(fixed),
-                f"PHP {branch} floor is below the PHP2Shell fix {fixed}.",
+                f"PHP {branch} floor is below its security release {fixed}.",
             )
         self.assertIn("exit(1)", code[m.start():])
+
+    def test_wordpress_tree_comes_from_its_own_pinned_image(self):
+        """Docker Hub rebuilds only the newest WordPress branch's images, so
+        the 7.1 images stopped at PHP 8.3.37 when 7.2 shipped. PHP and Apache
+        come from WORDPRESS_IMAGE (the current wordpress:php8.3-apache), the
+        WordPress tree from WORDPRESS_CORE_IMAGE: the runtime's own tree is
+        removed whole first, since a COPY over it would leave the newer
+        branch's files beside the older one's, and the copy is www-data's as
+        the official image's is.
+        """
+        text = _read(WP_DOCKERFILE)
+        args = _arg_defaults(text)
+        for name in ("WORDPRESS_IMAGE", "WORDPRESS_CORE_IMAGE"):
+            self.assertRegex(args.get(name, ""),
+                             r"^wordpress:[\w.-]+@sha256:[a-f0-9]{64}$", name)
+        self.assertRegex(
+            args["WORDPRESS_IMAGE"], r"^wordpress:php\d+\.\d+-apache@",
+            "The runtime is named by its PHP branch and SAPI, so a re-pin "
+            "never changes either unseen.")
+        refs = _from_refs(text)
+        self.assertEqual(
+            refs, [(args["WORDPRESS_CORE_IMAGE"], "wordpress-core"),
+                   (args["WORDPRESS_IMAGE"], None)],
+            "The last FROM, the image that ships, is the runtime.")
+        code = _strip_comments(text)
+        rm_at = code.index("RUN rm -rf /usr/src/wordpress\n")
+        copy = ("COPY --from=wordpress-core --chown=www-data:www-data "
+                "/usr/src/wordpress /usr/src/wordpress\n")
+        self.assertLess(rm_at, code.index(copy))
+        self.assertLess(code.index(copy), code.index("ARG WORDPRESS_BRANCH="),
+                        "The branch check must read the tree that ships.")
+        self.assertLess(code.index("ARG WORDPRESS_BRANCH="),
+                        code.index("$floor = ["))
 
     def test_session_upload_progress_is_off(self):
         ini = _read("app/Resources/docker/wordpress/onionpress-php-hardening.ini")

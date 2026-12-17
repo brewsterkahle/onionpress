@@ -43,7 +43,7 @@
 # ARGs used in FROM lines must be declared before the first FROM (global
 # scope) and re-declared inside any stage that needs them.
 
-ARG TOR_IMAGE=containers.torproject.org/tpo/onion-services/onimages/tor:trixie@sha256:f1e4cb9fa549a168f4bcda332c035d664e034ac26d29b8599ec4b5b88a4b560a
+ARG TOR_IMAGE=containers.torproject.org/tpo/onion-services/onimages/tor:trixie@sha256:028a5d30d2c7790fd078f6f4e656bd8a809147c68a99ab8dbffa3d7a8e39b802
 ARG DOCKER_CLI_IMAGE=docker:29.8.1-cli@sha256:018edbc908e08fcc9dbf029c812c34251e9b4719e6f71ca0e5eae2a987d014ca
 
 # Stage 1: Build mkp224o for vanity .onion address generation. Lives in this

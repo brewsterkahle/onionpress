@@ -538,7 +538,8 @@ would be one more thing to forget.
 | mkp224o | tor | `ARG MKP224O_VERSION` + `ARG MKP224O_COMMIT`, asserted after clone |
 | mkp224o ISA baseline | tor | `CFLAGS="-O3 -march=… -fomit-frame-pointer"` per `TARGETARCH`, asserted after configure |
 | Tor apt signing key | tor | verified inside the Tor Project's own image build (fingerprint `A3C4…DD89`); this repo pins the resulting image by digest instead |
-| WordPress base | wordpress | `ARG WORDPRESS_IMAGE` — tag + index digest |
+| WordPress runtime (PHP, Apache, entrypoint) | wordpress | `ARG WORDPRESS_IMAGE` — `wordpress:php8.3-apache`, tag + index digest |
+| WordPress tree (`/usr/src/wordpress`) | wordpress | `ARG WORDPRESS_CORE_IMAGE` — the newest image of `WORDPRESS_BRANCH`, tag + index digest |
 | wp-cli | wordpress | `ARG WP_CLI_VERSION` + `ARG WP_CLI_SHA256`, verified |
 | tor image (stress worker) | tests/stress | `ARG TOR_IMAGE`, supplied by the builder |
 
@@ -795,7 +796,8 @@ resolves to a single-platform manifest:
 ```bash
 build/base-image-digest.sh containers.torproject.org/tpo/onion-services/onimages/tor:trixie
 build/base-image-digest.sh docker:29.8.1-cli
-build/base-image-digest.sh wordpress:latest
+build/base-image-digest.sh wordpress:php8.3-apache   # WORDPRESS_IMAGE
+build/base-image-digest.sh wordpress:7.1             # WORDPRESS_CORE_IMAGE
 ```
 
 (`docker buildx imagetools inspect <tag>` reports the same digest when you
@@ -813,6 +815,30 @@ Two coupling rules:
   actually landed in the generated `GNUmakefile`, so a change upstream fails
   the build loudly instead of quietly shipping an unoptimised miner.
 
+#### PHP and WordPress come from two images
+
+Docker Hub rebuilds only the newest WordPress branch's images. When 7.2
+shipped (2026-12-11) the `7.1` tags stopped at PHP 8.3.37, and the PHP
+security release of 2026-12-17 (8.3.38) reached only the 7.2 images. So the
+wordpress Dockerfile takes its runtime (PHP with its extensions and ini
+files, Apache, the entrypoint) from `WORDPRESS_IMAGE`, the current
+`wordpress:php8.3-apache` whatever WordPress it carries, removes that
+image's `/usr/src/wordpress` and copies in the one from
+`WORDPRESS_CORE_IMAGE`, the newest image of `WORDPRESS_BRANCH`. Both are the
+official image, built from one template (docker-library/wordpress), so one's
+entrypoint and `wp-config-docker.php` fit the other.
+
+- **Re-pin `WORDPRESS_IMAGE` before every image publish**, and at once when
+  PHP ships a security release: raise the Dockerfile's `$floor` (and
+  `FLOORS` in `tests/test_dockerfile_pins.py`) to the new versions first, so
+  the build fails until the pin carries them.
+- `WORDPRESS_CORE_IMAGE` moves only within its branch, or with
+  `WORDPRESS_BRANCH` (below). While Docker Hub's current branch is ours, it
+  is the same digest as `WORDPRESS_IMAGE`.
+- After a re-pin, compare the built image with the last published one: the
+  PHP version, `php -m`, `apache2ctl -M`, and `/usr/src/wordpress` file by
+  file against `WORDPRESS_CORE_IMAGE`'s.
+
 #### Moving to a new WordPress branch
 
 `WORDPRESS_BRANCH` in `app/Resources/docker/wordpress/Dockerfile` names the
@@ -824,8 +850,8 @@ newer, of this one (over Tor, like a security release; then `wp core
 update-db --network` and the checksum audit). Never past it and never down
 (`tests/test_wordpress_branch_upgrade.py`).
 
-So re-pinning `WORDPRESS_IMAGE` to a base on a new branch is a WordPress
-upgrade for every user. Before raising `WORDPRESS_BRANCH`, start a site
+So re-pinning `WORDPRESS_CORE_IMAGE` to an image of a new branch is a
+WordPress upgrade for every user. Before raising `WORDPRESS_BRANCH`, start a site
 on the old image in a throwaway VM (never the live one; see "Integration
 tests"), provision it as setup does, switch it to the new image, and check
 that the audit logs `core updated to … and DB migrated`, then: every public
