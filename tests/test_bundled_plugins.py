@@ -245,7 +245,7 @@ class TestLaunchers(unittest.TestCase):
 
     def test_install_plugin_prints_the_pinned_version(self):
         for slug, version in (("cache-enabler", "1.8.17"),
-                              ("internet-archive-wayback-machine-link-fixer", "1.4.2")):
+                              ("internet-archive-wayback-machine-link-fixer", "1.5.0")):
             with self.subTest(slug):
                 r = subprocess.run(["bash", INSTALL, "--pinned-version", slug],
                                    capture_output=True, text=True, timeout=30)
@@ -1060,7 +1060,7 @@ class TestLinkFixerPolicyPhp(_PhpCase):
         self.tor_rules = "\n".join(funcs)
         self.EXTRA = self.tor_rules
 
-    IA_HEADERS = "array( 'WP-Wayback-Link-Fixer' => '1.4.2' )"
+    IA_HEADERS = "array( 'WP-Wayback-Link-Fixer' => '1.5.0' )"
 
     def _guard(self, url, body="null", headers=IA_HEADERS, pre="false"):
         out = self.php(f"$r = apply_filters( 'pre_http_request', {pre}, array( 'headers' => {headers},"
@@ -1094,7 +1094,7 @@ class TestLinkFixerPolicyPhp(_PhpCase):
     def test_only_link_fixer_requests(self):
         url = f"https://archive.org/wayback/available/?url=http://{ONION}/"
         self.assertEqual(self._guard(url, headers="array()"), False)
-        self.assertEqual(self._guard(url, headers="'wp-wayback-link-fixer: 1.4.2'"), "refused")
+        self.assertEqual(self._guard(url, headers="'wp-wayback-link-fixer: 1.5.0'"), "refused")
         self.assertEqual(self._guard(url, headers="array( 'wp-wayback-link-fixer' => 'x' )"), "refused")
         # Job status and system status name no link.
         self.assertEqual(self._guard("https://web-wp.archive.org/save/status/spn2-abc"), False)
@@ -1109,17 +1109,18 @@ class TestLinkFixerPolicyPhp(_PhpCase):
     def test_verified_tls_and_bounded_timeouts(self):
         out = self.php(r"""
 $f = function ( $args ) { return apply_filters( 'http_request_args', $args, 'https://web.archive.org/save/' ); };
-$h = array( 'WP-Wayback-Link-Fixer' => '1.4.2' );
+$h = array( 'WP-Wayback-Link-Fixer' => '1.5.0' );
 $out = array(
     $f( array( 'headers' => $h, 'sslverify' => false, 'timeout' => 1000 ) ),
+    $f( array( 'headers' => $h, 'timeout' => 5 ) ),
     $f( array( 'headers' => $h, 'timeout' => 10 ) ),
     $f( array( 'headers' => $h, 'timeout' => 45 ) ),
     $f( array( 'headers' => $h, 'timeout' => 5000 ) ),
     $f( array( 'headers' => array(), 'sslverify' => false, 'timeout' => 5 ) ),
 );
 """)
-        self.assertEqual([o.get("sslverify") for o in out], [True, True, True, True, False])
-        self.assertEqual([o["timeout"] for o in out], [60, 30, 45, 60, 5])
+        self.assertEqual([o.get("sslverify") for o in out], [True, True, True, True, True, False])
+        self.assertEqual([o["timeout"] for o in out], [60, 30, 30, 45, 60, 5])
 
     def test_the_scan_pace(self):
         out = self.php("$out = array( apply_filters( 'iawmlf_posts_per_batch', 10 ),"

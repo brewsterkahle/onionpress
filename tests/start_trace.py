@@ -109,7 +109,7 @@ class Scenario:
         self.docker = {"volumes": ["onionpress-onion-keys", "onionpress-tor-state"],
                        "wp_installed": True, "wp_port_host": "127.0.0.1",
                        "plugins": {"cache-enabler": "1.8.17",
-                                   "internet-archive-wayback-machine-link-fixer": "1.4.2"}}
+                                   "internet-archive-wayback-machine-link-fixer": "1.5.0"}}
         self.docker.update(docker or {})
         self.config = config
         self.files = files or {}
