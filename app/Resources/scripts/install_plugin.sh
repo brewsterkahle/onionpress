@@ -29,7 +29,7 @@ plugin_pin() {
         cache-enabler)
             echo "1.8.17 d57e23c3c1ca84fce4b14feeaaf493ba00f2a7e443bfbb7066b234285c7b7235" ;;
         internet-archive-wayback-machine-link-fixer)
-            echo "1.4.2 874d7dc369acc8a363c8f0c73e0ba65e3b12d6fe366bf85985800de6eab91112" ;;
+            echo "1.5.0 aef08b4bddd565e893202df07d503e933c50766f3f1c63ac5585e2aa557cf0ab" ;;
         *) return 1 ;;
     esac
 }

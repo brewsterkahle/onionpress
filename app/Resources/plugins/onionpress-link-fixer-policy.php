@@ -17,10 +17,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 /*
- * What the Link Fixer (1.4) does, as far as it matters here:
+ * What the Link Fixer (1.5) does, as far as it matters here:
  *
  * - For each published post (when it is saved, and in a background scan
- *   of the posts it has not seen) it collects the http(s) links and, for
+ *   of the posts it has not seen) it collects the http(s) links, in the
+ *   post as rendered by its blocks and shortcodes, and, for
  *   every new one, asks archive.org's availability API for a snapshot, asks
  *   Save Page Now for one if there is none, and has archive.org's live-web
  *   checker (iabot-api.archive.org) test the link from time to time.
@@ -113,11 +114,12 @@ add_filter( 'pre_http_request', 'onionpress_link_fixer_guard', 5, 3 );
 
 /**
  * http_request_args: every Link Fixer request verifies archive.org's
- * certificate (its Save Page Now POST turns verification off, and through
- * a Tor exit that would let the exit answer in archive.org's name and read
- * the request, API keys included), and gets 30 to 60 seconds: its 10-second
- * lookups time out over Tor, and its checker and Save Page Now ask for
- * 5000 and 1000 seconds, which would hold a PHP worker that long.
+ * certificate (through 1.4 its Save Page Now POST turned verification off;
+ * through a Tor exit that would let the exit answer in archive.org's name
+ * and read the request, API keys included), and gets 30 to 60 seconds: its
+ * 5- and 10-second lookups time out over Tor (through 1.4 the checker and
+ * Save Page Now asked for 5000 and 1000 seconds, which would have held a
+ * PHP worker that long).
  */
 function onionpress_link_fixer_request_args( $args, $url = '' ) {
     if ( ! is_array( $args ) || ! onionpress_link_fixer_is_its_request( $args ) ) {

@@ -13,7 +13,7 @@
 #
 # USAGE
 #   build/pin-wp-plugin.sh cache-enabler 1.8.17
-#   build/pin-wp-plugin.sh internet-archive-wayback-machine-link-fixer 1.4.2
+#   build/pin-wp-plugin.sh internet-archive-wayback-machine-link-fixer 1.5.0
 #
 #   Run it twice, a while apart: WordPress.org builds plugin zips itself, and
 #   a hash that differs between two fetches of one version is not pinnable.

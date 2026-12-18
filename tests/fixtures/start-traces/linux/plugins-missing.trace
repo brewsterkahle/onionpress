@@ -16,11 +16,11 @@ docker volume ls --format {{.Name}}
 docker compose up -d --no-deps tor [BIND=127.0.0.1]
 docker port onionpress-tor 9050/tcp
 docker exec -u www-data onionpress-wordpress sed -n s/^[[:space:]*]*Version:[[:space:]]*//p /var/www/html/wp-content/plugins/internet-archive-wayback-machine-link-fixer/internet-archive-wayback-machine-link-fixer.php
-log Installing Internet Archive Wayback Machine Link Fixer 1.4.2...
+log Installing Internet Archive Wayback Machine Link Fixer 1.5.0...
 docker exec onionpress-wordpress true
 docker exec onionpress-wordpress mktemp -d /tmp/onionpress-plugin-XXXXXX
 docker exec onionpress-wordpress bash -c for i in {1..30}; do for h in onionheaven onionpress-tor; do (exec 3<>"/dev/tcp/$h/9050") 2>/dev/null && exit 0; done; sleep 1; done; exit 1
-docker exec onionpress-wordpress curl -sSL -f --max-time 300 --speed-limit 1024 --speed-time 30 --socks5-hostname onionheaven:9050 -o /tmp/onionpress-plugin-abcdef/plugin.zip https://downloads.wordpress.org/plugin/internet-archive-wayback-machine-link-fixer.1.4.2.zip
+docker exec onionpress-wordpress curl -sSL -f --max-time 300 --speed-limit 1024 --speed-time 30 --socks5-hostname onionheaven:9050 -o /tmp/onionpress-plugin-abcdef/plugin.zip https://downloads.wordpress.org/plugin/internet-archive-wayback-machine-link-fixer.1.5.0.zip
 docker cp onionpress-wordpress:/tmp/onionpress-plugin-abcdef/plugin.zip $TEMPDIR/internet-archive-wayback-machine-link-fixer.zip
 docker exec onionpress-wordpress rm -rf /tmp/onionpress-plugin-abcdef
 log Failed to download and verify Internet Archive Wayback Machine Link Fixer - check log for details
