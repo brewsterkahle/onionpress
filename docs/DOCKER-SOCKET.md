@@ -231,7 +231,8 @@ and leave `onionheaven.sealed` aside without a word; the README in the zip
 says so.
 
 **Checklist for the hub Mac.** The volume itself holds every registrant's
-key in the clear, inside the VM disk (`~/.onionpress/colima/_lima/colima/diffdisk`):
+key in the clear, inside the VM disk (`~/.onionpress/colima/_lima/colima/diffdisk`; a VM made since Colima
+0.10.3: `~/.onionpress/colima/_lima/_disks/colima/datadisk`):
 
 - FileVault on.
 - Time Machine to an encrypted backup disk, or the VM excluded from it:

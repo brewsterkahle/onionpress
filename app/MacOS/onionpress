@@ -218,7 +218,7 @@ export PATH="$BIN_DIR:$PATH"
 export PYTHONDONTWRITEBYTECODE=1
 export COLIMA_HOME="$COLIMA_HOME"
 export LIMA_HOME="$COLIMA_HOME/_lima"
-# Colima (v0.8.1, config/files.go configBaseDir) honours $COLIMA_HOME only
+# Colima (v0.8.1 to v0.10.3, config/files.go configBaseDir) honours $COLIMA_HOME only
 # when the directory already exists; otherwise it silently uses ~/.colima
 # for its config and for the Docker socket it has Lima forward
 # (`hostSocket:` in the instance's lima.yaml). Launchers through 2.5.6
@@ -670,6 +670,7 @@ recover_docker_socket_forward() {
         log "$who: colima stop failed — forcing"
         "$BIN_DIR/colima" stop -f >> "$LOG_FILE" 2>&1 || true
     fi
+    keep_vm_image_store
     if ! colima_start_with_vm_settings "$cpu" "$memory" "$disk"; then
         log "$who: Colima could not start the VM — giving up; see $LOG_FILE"
         return 1
@@ -732,7 +733,17 @@ setup_bundled_plugins() {
 colima_start_with_vm_settings() {
     local cpu="$1" memory="$2" disk="$3"
     local diffdisk="$COLIMA_HOME/_lima/colima/diffdisk" bytes
-    if [ "$VM_ARCH" = "aarch64" ] && [ -f "$diffdisk" ]; then
+    # A VM made by Colima 0.9 or newer keeps its Docker data on a disk of
+    # its own, and --disk is that disk's size (its system disk is
+    # --root-disk, 20 GiB). Raw on both architectures.
+    local datadisk="$COLIMA_HOME/_lima/_disks/colima/datadisk"
+    if [ -f "$datadisk" ]; then
+        bytes=$(wc -c < "$datadisk" 2>/dev/null | tr -d '[:space:]')
+        if [ "$bytes" -ge 1073741824 ] 2>/dev/null; then
+            disk=$(( bytes / 1073741824 ))
+            log "The VM exists with a ${disk}GB data disk: starting it at that size"
+        fi
+    elif [ "$VM_ARCH" = "aarch64" ] && [ -f "$diffdisk" ]; then
         # wc -c reads a regular file's length without reading the file,
         # and is the same on a Mac and on the CI's Linux (stat is not).
         bytes=$(wc -c < "$diffdisk" 2>/dev/null | tr -d '[:space:]')
@@ -886,6 +897,8 @@ recover_lima_vm() {
     local who="$1"
     log "$who: Docker daemon not reachable — restarting Lima VM first"
     export COLIMA_HOME LIMA_HOME
+    # `stop -f` SIGKILLs whatever process the PID files name.
+    clear_recycled_vm_pids
     "$BIN_DIR/limactl" stop -f colima >> "$LOG_FILE" 2>&1 || true
     # Wait briefly for hostagent processes to fully die before starting
     # again — lima can trip over itself otherwise.
@@ -1243,8 +1256,79 @@ release_vm_start_lock() {
     [ "$(tr -d '[:space:]' < "$VM_START_LOCK" 2>/dev/null)" != "$$" ] || rm -f "$VM_START_LOCK"
 }
 
+# Forget a VM PID file whose number now belongs to another program.
+#
+# Lima writes vz.pid and ha.pid beside the VM's disk. A Mac restarted
+# while OnionPress was still quitting leaves them behind, and once macOS
+# has given the number to some other process Lima takes the VM's driver
+# for running: every start fails with "vz driver is running but host
+# agent is not" for as long as that process lives, and `limactl stop -f`
+# would SIGKILL it. Lima 2.2.1 and newer distrust a file from a previous boot, but only
+# one they wrote themselves. A dead PID is Lima's own to clean up; a live
+# one is the VM's when it is a limactl (the VZ driver runs in the host
+# agent) or QEMU.
+clear_recycled_vm_pids() {
+    local file pid cmd
+    for file in vz.pid qemu.pid ha.pid; do
+        file="$LIMA_HOME/colima/$file"
+        [ -f "$file" ] || continue
+        pid=$(tr -d '[:space:]' < "$file" 2>/dev/null)
+        [[ "$pid" =~ ^[0123456789]{1,10}$ ]] || continue
+        cmd=$(ps -ww -p "$pid" -o command= 2>/dev/null)
+        case "$cmd" in
+            ""|*limactl*|*qemu-system-*) ;;
+            *)
+                log "The VM is not running: $(basename "$file") is left from before a restart, and its PID $pid is another program now. Removing the file"
+                rm -f "$file" ;;
+        esac
+    done
+}
+
+# Keep an existing VM's containers and images in sight.
+#
+# Colima 0.8.3 and newer write "containerd-snapshotter": true into the
+# VM's daemon.json unless the profile's docker section has features of its
+# own. A VM made before that holds everything in Docker's overlay2 store:
+# with the other store its containers and images disappear from Docker
+# (volumes stay), are all downloaded again, and the old ones fill the disk
+# where no prune sees them. So such a VM is told to stay as it is. A VM
+# made by Colima 0.9 or newer (it has a data disk) started on the new store.
+keep_vm_image_store() {
+    local conf="$COLIMA_HOME/default/colima.yaml" tmp
+    [ -f "$LIMA_HOME/colima/lima.yaml" ] || return 0
+    [ ! -e "$LIMA_HOME/_disks/colima" ] || return 0
+    [ -f "$conf" ] || return 0
+    ! grep -q '^[[:space:]]*containerd-snapshotter:' "$conf" || return 0
+    tmp=$(mktemp "$conf.XXXXXX") || return 0
+    if awk '
+        function add(indent) {
+            print indent "features:"
+            print indent indent "buildkit: true"
+            print indent indent "containerd-snapshotter: false"
+            added = 1
+        }
+        !added && /^docker: *([{][}]|null) *$/ { print "docker:"; add("  "); next }
+        !added && !section && /^docker: *$/ { print; section = 1; next }
+        # The section has keys of its own: the same indent as theirs.
+        section && !added { match($0, /^ */); add(RLENGTH ? substr($0, 1, RLENGTH) : "  ") }
+        section && /^[^ #]/ { section = 0 }
+        section && /^ +features:/ { clash = 1 }
+        { print }
+        END { exit (added && !clash) ? 0 : 1 }
+    ' "$conf" > "$tmp" && mv -f "$tmp" "$conf"; then
+        log "This VM was made by an older Colima: keeping its Docker image store"
+    else
+        rm -f "$tmp"
+        log "WARNING: could not keep this VM's Docker image store ($conf has a docker section of its own); its images may be downloaded again"
+    fi
+    return 0
+}
+
 start_vm() {
     take_vm_start_lock
+
+    clear_recycled_vm_pids
+    keep_vm_image_store
 
     if ! RUNTIME=$(detect_container_runtime); then
         install_docker || exit $?

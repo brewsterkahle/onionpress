@@ -129,7 +129,7 @@ class TestHarness(unittest.TestCase):
         "docker_socket_forward_is_foreign", "recover_docker_socket_forward",
         "wait_for_docker", "lima_vm_running", "recover_lima_vm",
         "wait_for_docker_or_recover_vm", "vm_shell_bounded",
-        "save_previous_boot_journal",
+        "save_previous_boot_journal", "clear_recycled_vm_pids", "keep_vm_image_store",
     )
     DOCKER_STUB = """#!/bin/sh
 printf 'docker %s\\n' "$*" >> "$STUB_CALLS"

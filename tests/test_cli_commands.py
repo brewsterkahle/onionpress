@@ -524,6 +524,16 @@ class TestCmdUpdate(Sandbox):
         self.install.assert_called_once()
         self.assertEqual(self.install.call_args.args[1], "2.5.0")
 
+    def test_a_release_that_cannot_open_the_vm_is_not_installed(self):
+        # Colima 0.8.1 starts a newer Colima's VM without its Docker data
+        # (updater.downgrade_problem, tests/test_colima_upgrade.py).
+        self.up_to_date()
+        with mock.patch.object(updater, "downgrade_problem", return_value="No way back.") as problem:
+            self.assertEqual(self._update(yes=True, force=True, json_output=True), 1)
+        problem.assert_called_once_with("2.5.0", self.paths.colima_home)
+        self.assertEqual(self.answer()["error"], "No way back. Nothing was installed.")
+        self.install.assert_not_called()
+
     def test_a_chosen_version_reaches_the_lookup(self):
         self._update(yes=True, version="2.6.0", pre=True)
         self.check.assert_called_with("2.6.0", True, log=self.log)
