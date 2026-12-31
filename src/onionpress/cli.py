@@ -427,6 +427,11 @@ def cmd_update(paths, log, *, check: bool = False, yes: bool = False,
     if c.install_problem:
         log(f"ERROR: update: {c.install_problem}")
         return _confirm.answer_error(f"{c.install_problem} Nothing was installed.", json_output)
+    if mac:
+        problem = updater.downgrade_problem(latest, paths.colima_home)
+        if problem:
+            log(f"ERROR: update: {problem}")
+            return _confirm.answer_error(f"{problem} Nothing was installed.", json_output)
     if not mac:
         problem = _linux_update_problem()
         if problem:

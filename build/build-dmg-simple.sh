@@ -86,8 +86,8 @@ echo "Downloading container runtime binaries..."
 TEMP_BIN_DIR=$(mktemp -d)
 
 # Version configuration
-COLIMA_VERSION="v0.8.1"
-LIMA_VERSION="2.0.3"
+COLIMA_VERSION="v0.10.3"
+LIMA_VERSION="2.3.2"
 DOCKER_VERSION="27.5.1"
 DOCKER_COMPOSE_VERSION="v2.40.2"  # >=2.40.2 closes CVE-2025-62725 (HIGH)
 MKP224O_VERSION="v1.7.0"
@@ -106,10 +106,10 @@ SODIUM_VERSION="1.0.20"
 # checksums.txt; download.docker.com and libsodium publish none for the
 # tarballs (libsodium signs with minisign), so those two are hashed from a
 # download: `shasum -a 256 <file>`. Recorded 2026-10-26.
-COLIMA_SHA256_X86_64="791330c62c60389f70e5e1c33a56c35502a9e36e544a418daea0273e539acbf4"
-COLIMA_SHA256_ARM64="c266fcb272b39221ef6152d2093bb02a1ebadc26042233ad359e1ae52d5d5922"
-LIMA_SHA256_X86_64="0806bcb83a08411e9d878b43b2c4203f1556fe14f9f8ba1e5f0d5d9a3c2c0bd8"
-LIMA_SHA256_ARM64="22aee997df59e4fd448041b2d1214e48bd8eaf705d2d48a4307d65c1b179dc97"
+COLIMA_SHA256_X86_64="3082737fe8a98afda11cba7d9a20b6e56fe80c6153464beda04bec630758770b"
+COLIMA_SHA256_ARM64="980ad8bf61a4ca370243f4cb41401a61276dcd2c2502bee7b9b86f9250169f34"
+LIMA_SHA256_X86_64="ee8fdd7001c04ae27056b212cef451a5453fa9533858a2d74773dc8a179f9f6f"
+LIMA_SHA256_ARM64="40fcf4757d218735382c25ac69b82eb6cff87e85f55eb476352372080d92cf51"
 DOCKER_SHA256_X86_64="425560a99d1231433ae4b7149a4d1235461cb28783af32481741a367bd1a9f6a"
 DOCKER_SHA256_ARM64="b0366bf473b9b97b0c5556c4c2fd6d92ea63e4848af2f869c93a98d2e2e1d3fa"
 COMPOSE_SHA256_X86_64="f6b1a46b31647077a1b707f223ec80d21015d948c821338fec3477418b3d6f6c"
@@ -157,7 +157,7 @@ if command -v gh >/dev/null 2>&1; then
 fi
 
 # Versioned binary cache. These binaries are static artifacts of pinned
-# versions — once we've downloaded and lipo'd colima-v0.8.1 into a
+# versions — once we've downloaded and lipo'd colima-v0.10.3 into a
 # universal binary, it's bit-identical for every subsequent build. Cache
 # keyed by version saves ~3-5 min per iteration. Gitignored; safe to
 # rm -rf to force re-downloads.

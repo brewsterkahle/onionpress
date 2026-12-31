@@ -1108,6 +1108,20 @@
 - **App state stays in `~/.onionpress/`**, never `~/Library/Application
   Support/` (spaces and the 104-char socket limit break Colima/Docker).
 - New VMs get a 20 GiB disk (`VM_DISK`, 100 for a hub; fixed at creation).
+- **An existing VM keeps its Docker image store** (`keep_vm_image_store`:
+  Colima 0.8.3+ switches it, and the containers and images vanish), and a
+  PID file whose number another program has is removed before Lima reads it
+  (`clear_recycled_vm_pids`, before `limactl stop -f` too, which would kill
+  that program). `tests/test_colima_upgrade.py`.
+- Lima 2.0.3 gave the VM five seconds to shut down, then cut it off: a
+  container `compose down` had removed could be back without its network. A failed `compose up` removes our stopped containers of a
+  network that is gone (`remove_containers_of_lost_networks`), then tries
+  again. `tests/test_start_core.py`.
+- **No way back over a VM with a data disk** (`_lima/_disks/colima`, made
+  by Colima 0.9+): Colima 0.8.1 opens it with an empty Docker and reports
+  success, so `updater.downgrade_problem` refuses releases up to 2.8.2.
+  Bumping Colima or Lima means an upgrade of a VM made by the last release,
+  live, before it ships. `tests/test_colima_upgrade.py`.
 - **One VM start: the launcher's `start_vm`** (its `start`, and `start-vm`
   for the app bundle's `launcher.sh`, which starts the MenubarApp, runs
   `start-vm` while the icon is gray, and runs no Colima of its own, #545).

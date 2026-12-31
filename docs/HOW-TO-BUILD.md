@@ -454,7 +454,7 @@ Every command in this document was run, and its output checked, on:
 | Xcode CLT | Swift 6.4 |
 | Python | 3.14.7 (Homebrew) for scripts and tests; `uv` 0.12.15 for the dev-grade DMG |
 | ImageMagick | 7.1.2 |
-| Docker | client 27.5.1 / server 27.4.0 (Colima 0.8.1), Compose 2.40.2 — classic builder, no buildx |
+| Docker | client 27.5.1 / server 27.4.0 (Colima 0.8.1; a new VM is 29.5.2 since Colima 0.10.3), Compose 2.40.2 — classic builder, no buildx |
 | tor image | under a minute after pulling the Tor Project base image, isolated Colima 6 CPU / 8 GB |
 | DMG | 3 min 43 s, dev-grade |
 | `docker-publish.yml` | 2 min 12 s end to end in a fork (run 36064530531, 2026-09-24), GitHub-hosted runners only (`ubuntu-latest`, `ubuntu-24.04-arm`), all three images amd64 + arm64; was 8 min 50 s when the tor image still compiled arti |

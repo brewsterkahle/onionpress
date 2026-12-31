@@ -29,6 +29,24 @@ from dataclasses import dataclass, field
 from . import __version__
 
 
+# The last release whose Colima (0.8.1) knows one disk per VM. Newer ones
+# put a new VM's Docker data on a disk of its own; an older Colima starts
+# such a VM without it and says all is well: an empty Docker, a site that
+# looks wiped, and a first-run setup offered over it.
+LAST_SINGLE_DISK_RELEASE = "2.8.2"
+
+
+def downgrade_problem(version, colima_home):
+    """Why *version* must not be installed over this Mac's VM, or None."""
+    if not colima_home or version_newer(version, LAST_SINGLE_DISK_RELEASE):
+        return None
+    if not os.path.exists(os.path.join(colima_home, "_lima", "_disks", "colima")):
+        return None
+    return (f"OnionPress {version} cannot open this Mac's VM: it would start with an empty "
+            f"Docker, as if the site were gone. To go back to it, make a backup, uninstall, "
+            f"install {version} and restore the backup.")
+
+
 def _parse_version(version_str):
     """Parse a version string like '2.10.3' into a tuple of ints."""
     try:

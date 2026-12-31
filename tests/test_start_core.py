@@ -121,6 +121,35 @@ class TestStartCoreOrder(Base):
             "WARNING: docker compose up failed (attempt 3/3)",
             "ERROR: docker compose up failed after 3 attempts"])
 
+    def test_a_container_whose_network_is_gone_is_made_anew(self):
+        # An interrupted stop: compose's `up` fails on it for ever.
+        state = {"onionpress-db": "false lost", "onionpress-tor": "true lost",
+                 "onionpress-wordpress": "false here", "onionheaven": "false"}
+        for ups, networks, removed in ((1, "here\nother\n", ["onionpress-db"]),
+                                       (0, "here\n", []), (1, "", [])):
+            with self.subTest(ups=ups, networks=networks):
+                docker, runs = FakeDocker(up_fails=ups), []
+
+                def run(args, **_kw):
+                    runs.append(args)
+                    if args[:2] == ["network", "ls"]:
+                        return DockerResult(0, networks, "")
+                    if args[0] == "inspect":
+                        return DockerResult(*((0, state[args[-1]], "") if args[-1] in state
+                                              else (1, "", "No such container")))
+                    return DockerResult(0, "", "")
+                docker.run = run
+                self.assertTrue(self.manager(docker).start_core(launcher="mac", egress=lambda: None))
+                self.assertEqual([a[1:] for a in runs if a[0] == "rm"], [[n] for n in removed])
+
+    def test_the_repair_knows_every_container_of_the_stack(self):
+        import re
+        names = set()
+        for name in ("docker-compose.yml", "docker-compose.cloudflare.yml"):
+            with open(os.path.join(ROOT, "app/Resources/docker", name), encoding="utf-8") as f:
+                names |= set(re.findall(r"^    container_name: (\S+)", f.read(), re.M))
+        self.assertEqual(set(containers._COMPOSE_CONTAINERS), names)
+
     def test_output_goes_where_each_launcher_put_it(self):
         for launcher, where in (("mac", os.path.join(self.data, "onionpress.log")),
                                 ("linux", None)):
