@@ -213,6 +213,10 @@ FARM_WORKER_NAME = re.compile(r"onionheaven-(poll|takeover)-[0-9]+")
 _TOR_NETWORK_CONTAINER_RE = re.compile(
     r"onionpress-(tor|wordpress|db|cloudflared)|onionheaven"
     r"|onionheaven-(poll|takeover)-[0-9]+")
+# docker-compose*.yml's container_names.
+_COMPOSE_CONTAINERS = (
+    "onionpress-tor", "onionpress-wordpress", "onionpress-db", "onionpress-autoheal",
+    "onionpress-autoheal-proxy", "onionheaven-farm", "onionheaven", "onionpress-cloudflared")
 _BRIDGE_NAME_OPTION = "com.docker.network.bridge.name"
 
 
@@ -620,6 +624,10 @@ class ContainerManager:
             else:
                 self._log(f"WARNING: docker compose up failed (attempt {attempt}/{retries})")
             if attempt < retries:
+                try:
+                    self.remove_containers_of_lost_networks()
+                except Exception as e:
+                    self._log(f"Could not check for containers of a lost network: {e}")
                 time.sleep(5)
 
         if launcher is None:
@@ -821,6 +829,32 @@ class ContainerManager:
             ["network", "inspect", "--format", "{{range .Containers}}{{.Name}} {{end}}",
              wordpress_egress.TOR_NETWORK], timeout=15, quiet=True)
         return result.output.split() if result.ok else []
+
+    def remove_containers_of_lost_networks(self) -> None:
+        """Remove our stopped containers whose network is gone, so the next
+        `compose up` makes them anew (their data is in volumes).
+
+        Lima 2.0.3 gave a Mac's VM five seconds to shut down and then cut
+        it off. When that was too short, `compose down`'s last container
+        was back after the quit while its network was not, and every
+        `compose up` failed with "network ... not found" (2026-12-30).
+        Lima 2.3 waits 30 s, but the quit before an update is still the
+        old one's. Never forced: a running container stays.
+        """
+        listed = self.docker.run(["network", "ls", "-q", "--no-trunc"], timeout=15, quiet=True)
+        networks = set(listed.stdout.split())
+        if not listed.ok or not networks:
+            return
+        for name in _COMPOSE_CONTAINERS:
+            inspected = self.docker.run(
+                ["inspect", "--type", "container", "--format",
+                 "{{.State.Running}}{{range .NetworkSettings.Networks}} {{.NetworkID}}{{end}}",
+                 name], timeout=15, quiet=True)
+            running, *ids = inspected.stdout.split() or ["true"]
+            if inspected.ok and running == "false" and set(ids) - networks:
+                self._log(f"{name} is left from an interrupted stop, on a network that is gone: "
+                          "removing it, to be made anew")
+                self.docker.run(["rm", name], timeout=30)
 
     def migrate_tor_network(self) -> bool:
         """Recreate an onionpress-network made before its bridge had a fixed

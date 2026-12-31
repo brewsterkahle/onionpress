@@ -10,8 +10,10 @@ docker ps -a --format {{.Names}}
 docker network inspect --format {{json .Options}} onionpress-network
 docker compose up -d wordpress db onionheaven autoheal
 log WARNING: 'docker compose up -d wordpress db onionheaven autoheal' failed (attempt 1/3). Check $TMP/home/.onionpress/onionpress.log for details.
+docker network ls -q --no-trunc
 docker compose up -d wordpress db onionheaven autoheal
 log WARNING: 'docker compose up -d wordpress db onionheaven autoheal' failed (attempt 2/3). Check $TMP/home/.onionpress/onionpress.log for details.
+docker network ls -q --no-trunc
 docker compose up -d wordpress db onionheaven autoheal
 log WARNING: 'docker compose up -d wordpress db onionheaven autoheal' failed (attempt 3/3). Check $TMP/home/.onionpress/onionpress.log for details.
 log ERROR: 'docker compose up -d wordpress db onionheaven autoheal' failed after 3 attempts.
